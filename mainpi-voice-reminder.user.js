@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Mainpi 看診進度語音報號助手
 // @namespace    https://github.com/dxgrey/No_Reminder
-// @version      1.3.0
-// @description  在 mainpi.com 看診進度頁選擇監控診間、中文自然語音報號、靜音原網頁非勾選叮咚聲，並於左側提供防重疊動態看診時間軸、過號追蹤與歷史學習預測模型
+// @version      1.4.0
+// @description  在 mainpi.com 看診進度頁選擇監控診間、中文自然語音報號、靜音原網頁非勾選叮咚聲，並於左側提供防重疊、自動追蹤與目標縮尺的動態看診時間軸與預測圖表
 // @author       dxgrey
 // @match        https://www.mainpi.com/query*
 // @downloadURL  https://raw.githubusercontent.com/dxgrey/No_Reminder/main/mainpi-voice-reminder.user.js
@@ -61,6 +61,7 @@
   let pollTimer = null;
   let logs = [];
   let cachedVoices = [];
+  let chartAutoFollow = true;
 
   // ---------- Storage Helpers & Migration ----------
   function structuredCloneSafe(obj) {
@@ -967,6 +968,9 @@
             <span>📈 看診時間軸與預測</span>
           </div>
           <div class="mpvr-chart-controls">
+            <button type="button" class="mpvr-chart-btn mpvr-follow-btn" id="mpvr-follow-btn" style="display:none;" title="捲動回最新進度並恢復自動追蹤">
+              ⏭ 最新
+            </button>
             <button type="button" class="mpvr-chart-btn" id="mpvr-orient-btn" title="切換時間橫軸 / 時間縱軸">
               ${config.chartOrientation === 'horizontal' ? '↔ 橫式' : '↕ 直式'}
             </button>
@@ -988,7 +992,7 @@
 
           <div class="mpvr-chart-summary" id="mpvr-chart-summary"></div>
 
-          <div class="mpvr-chart-canvas-wrap" id="mpvr-chart-canvas-wrap">
+          <div class="mpvr-chart-canvas-wrap ${config.chartOrientation === 'horizontal' ? 'mode-horizontal' : 'mode-vertical'}" id="mpvr-chart-canvas-wrap">
             <svg id="mpvr-chart-svg" class="mpvr-chart-svg"></svg>
           </div>
 
@@ -1005,25 +1009,92 @@
 
     document.body.appendChild(root);
 
+    const wrap = document.getElementById('mpvr-chart-canvas-wrap');
+    const card = document.getElementById('mpvr-chart-card');
+    const followBtn = document.getElementById('mpvr-follow-btn');
+
+    const updateFollowBtnUI = () => {
+      if (followBtn) {
+        followBtn.style.display = chartAutoFollow ? 'none' : 'inline-block';
+      }
+    };
+
+    const syncAutoFollowFromScroll = () => {
+      if (config.chartOrientation === 'horizontal') {
+        const maxScroll = Math.max(0, wrap.scrollWidth - wrap.clientWidth);
+        chartAutoFollow = maxScroll <= 4 || maxScroll - wrap.scrollLeft <= 32;
+      } else {
+        const maxScroll = Math.max(0, wrap.scrollHeight - wrap.clientHeight);
+        chartAutoFollow = maxScroll <= 4 || maxScroll - wrap.scrollTop <= 32;
+      }
+      updateFollowBtnUI();
+    };
+
+    // 游標在圖表區時，攔截滾輪避免捲動到背景原網頁，並依目前方向一致移動時間軸
+    // 方向一致：滾輪往下 (delta > 0) 一律往較新／未來移動；滾輪往上 (delta < 0) 一律往過去移動
+    wrap.addEventListener(
+      'wheel',
+      (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+        if (config.chartOrientation === 'horizontal') {
+          wrap.scrollLeft += delta;
+        } else {
+          wrap.scrollTop += delta;
+        }
+        syncAutoFollowFromScroll();
+      },
+      { passive: false }
+    );
+
+    // 游標在圖表卡片的其他區域（標題列、過號列等）也阻止滾輪穿透到背景原網頁
+    card.addEventListener(
+      'wheel',
+      (e) => {
+        if (!wrap.contains(e.target)) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      },
+      { passive: false }
+    );
+
+    wrap.addEventListener('scroll', () => {
+      syncAutoFollowFromScroll();
+    });
+
+    followBtn.addEventListener('click', () => {
+      chartAutoFollow = true;
+      updateFollowBtnUI();
+      scrollChartToLatest();
+    });
+
     document.getElementById('mpvr-orient-btn').addEventListener('click', () => {
       config.chartOrientation =
         config.chartOrientation === 'horizontal' ? 'vertical' : 'horizontal';
       document.getElementById('mpvr-orient-btn').textContent =
         config.chartOrientation === 'horizontal' ? '↔ 橫式' : '↕ 直式';
+      wrap.classList.toggle('mode-horizontal', config.chartOrientation === 'horizontal');
+      wrap.classList.toggle('mode-vertical', config.chartOrientation === 'vertical');
+      chartAutoFollow = true;
+      updateFollowBtnUI();
       saveConfig();
       renderTimelineChart();
     });
 
     document.getElementById('mpvr-chart-collapse-btn').addEventListener('click', () => {
       config.chartCollapsed = !config.chartCollapsed;
-      document
-        .getElementById('mpvr-chart-card')
-        .classList.toggle('collapsed', config.chartCollapsed);
+      card.classList.toggle('collapsed', config.chartCollapsed);
       document.getElementById('mpvr-chart-collapse-btn').textContent = config.chartCollapsed
         ? '展開'
         : '收合';
       saveConfig();
-      if (!config.chartCollapsed) renderTimelineChart();
+      if (!config.chartCollapsed) {
+        chartAutoFollow = true;
+        updateFollowBtnUI();
+        renderTimelineChart();
+      }
     });
 
     window.addEventListener('resize', () => {
@@ -1032,6 +1103,18 @@
 
     renderChartTabs();
     renderTimelineChart();
+  }
+
+  function scrollChartToLatest() {
+    const wrap = document.getElementById('mpvr-chart-canvas-wrap');
+    if (!wrap) return;
+    if (config.chartOrientation === 'horizontal') {
+      wrap.scrollLeft = Math.max(0, wrap.scrollWidth - wrap.clientWidth);
+      wrap.scrollTop = 0;
+    } else {
+      wrap.scrollTop = Math.max(0, wrap.scrollHeight - wrap.clientHeight);
+      wrap.scrollLeft = 0;
+    }
   }
 
   function renderChartTabs() {
@@ -1046,6 +1129,9 @@
       btn.textContent = `${room.speechName} (${room.lastRaw || '--'})`;
       btn.addEventListener('click', () => {
         config.chartRoomId = room.id;
+        chartAutoFollow = true;
+        const followBtn = document.getElementById('mpvr-follow-btn');
+        if (followBtn) followBtn.style.display = 'none';
         saveConfig();
         renderChartTabs();
         renderTimelineChart();
@@ -1129,32 +1215,84 @@
       return;
     }
 
-    // 3. 決定時間軸範圍 [domainStart, domainEnd]
-    const firstTs = events[0].ts;
-    let maxTs = nowMs;
-    if (pred && pred.ready && pred.maxTs > maxTs) {
-      maxTs = pred.maxTs;
-    }
-    const minSpanMs = 2 * 60 * 1000;
-    if (maxTs - firstTs < minSpanMs) {
-      maxTs = firstTs + minSpanMs;
-    }
-    const padSpan = (maxTs - firstTs) * 0.08;
-    const domainStart = firstTs - padSpan * 0.35;
-    const domainEnd = maxTs + padSpan;
-    const domainSpan = Math.max(1000, domainEnd - domainStart);
+    // 保留捲動位置（若使用者手動往回看舊紀錄則不強行跳回最新）
+    const prevScrollLeft = wrap.scrollLeft;
+    const prevScrollTop = wrap.scrollTop;
 
-    const rect = wrap.getBoundingClientRect();
-    const wrapW = Math.max(260, Math.floor(rect.width) - 4);
-    const wrapH = Math.max(240, Math.floor(rect.height) - 4);
+    const wrapW = Math.max(220, wrap.clientWidth);
+    const wrapH = Math.max(180, wrap.clientHeight);
+    const hasActiveTarget = Boolean(myNum !== null && baseNum !== null && myNum > baseNum);
 
     if (config.chartOrientation === 'horizontal') {
-      renderHorizontalSvg(svg, wrapW, wrapH, events, domainStart, domainSpan, nowMs, myNum, leadCount, pred);
+      renderHorizontalSvg(svg, wrapW, wrapH, events, nowMs, myNum, leadCount, pred, hasActiveTarget);
     } else {
-      renderVerticalSvg(svg, wrapW, wrapH, events, domainStart, domainSpan, nowMs, myNum, leadCount, pred);
+      renderVerticalSvg(svg, wrapW, wrapH, events, nowMs, myNum, leadCount, pred, hasActiveTarget);
     }
 
     bindSvgTooltips(svg);
+
+    if (chartAutoFollow) {
+      scrollChartToLatest();
+    } else {
+      wrap.scrollLeft = prevScrollLeft;
+      wrap.scrollTop = prevScrollTop;
+    }
+  }
+
+  function buildTimelineScale({ visibleSpan, padStart, padEnd, firstTs, nowMs, eventCount, pred, hasActiveTarget, pxPerEvent }) {
+    const usableVisible = Math.max(150, visibleSpan - padStart - padEnd);
+    const hasFuture = Boolean(hasActiveTarget && pred && pred.ready && pred.maxTs > nowMs);
+
+    const rawHistMs = Math.max(60 * 1000, nowMs - firstTs);
+    const histPadStartMs = Math.max(15 * 1000, rawHistMs * 0.06);
+    const domainStart = firstTs - histPadStartMs;
+    const histSpanMs = Math.max(60 * 1000, nowMs - domainStart);
+
+    // 未來預測區最多佔可視範圍的 38%，確保最新實際進度與整個綠色預測區間同時可見
+    const maxFutureBudget = hasFuture ? Math.min(Math.floor(usableVisible * 0.38), 220) : 0;
+    const minFuturePx = hasFuture ? Math.min(110, maxFutureBudget) : 0;
+
+    const minHistPx = Math.max(110, usableVisible - (hasFuture ? maxFutureBudget : 0));
+    const desiredHistPx = Math.max(minHistPx, eventCount * pxPerEvent);
+    const histPxPerMs = desiredHistPx / histSpanMs;
+
+    let futurePx = 0;
+    let futureCompressed = false;
+    let futureSpanMs = 0;
+
+    if (hasFuture) {
+      futureSpanMs = Math.max(1000, pred.maxTs - nowMs);
+      const linearFuturePx = futureSpanMs * histPxPerMs;
+      if (linearFuturePx > maxFutureBudget) {
+        futurePx = maxFutureBudget;
+        futureCompressed = true;
+      } else {
+        futurePx = Math.max(minFuturePx, linearFuturePx);
+      }
+    }
+
+    const nowPos = padStart + desiredHistPx;
+    const totalCanvasSpan = Math.max(visibleSpan, Math.round(padStart + desiredHistPx + futurePx + padEnd));
+
+    const posOf = (ts) => {
+      if (ts <= nowMs || !hasFuture) {
+        return padStart + ((ts - domainStart) / histSpanMs) * desiredHistPx;
+      }
+      const frac = clamp((ts - nowMs) / futureSpanMs, 0, 1);
+      return nowPos + frac * futurePx;
+    };
+
+    return {
+      domainStart,
+      histSpanMs,
+      desiredHistPx,
+      nowPos,
+      futurePx,
+      futureCompressed,
+      hasFuture,
+      totalCanvasSpan,
+      posOf
+    };
   }
 
   function buildEventTooltip(ev, isLast, nextEv, nowMs) {
@@ -1176,22 +1314,37 @@
     );
   }
 
-  function renderHorizontalSvg(svg, w, h, events, domainStart, domainSpan, nowMs, myNum, leadCount, pred) {
-    const padL = 36;
-    const padR = 30;
-    const padT = 82; // 預留多層防重疊標籤空間
-    const padB = 46;
-    const chartW = Math.max(w, events.length * 56 + 220);
-    const chartH = Math.max(240, h);
-    const axisY = Math.round(padT + (chartH - padT - padB) * 0.52);
+  function renderHorizontalSvg(svg, w, h, events, nowMs, myNum, leadCount, pred, hasActiveTarget) {
+    const padL = 32;
+    const padR = 44;
+    const padT = 80;
+    const padB = 42;
 
-    const xOf = (ts) => padL + ((ts - domainStart) / domainSpan) * (chartW - padL - padR);
+    const scale = buildTimelineScale({
+      visibleSpan: w,
+      padStart: padL,
+      padEnd: padR,
+      firstTs: events[0].ts,
+      nowMs,
+      eventCount: events.length,
+      pred,
+      hasActiveTarget,
+      pxPerEvent: 54
+    });
+
+    const chartW = scale.totalCanvasSpan;
+    // 嚴格貼合容器高度，橫式絕不產生縱向捲軸
+    const chartH = Math.max(180, h);
+    const axisY = Math.round(padT + Math.max(24, (chartH - padT - padB) * 0.52));
+
+    const xOf = scale.posOf;
+    const nowX = scale.nowPos;
     const parts = [];
 
-    // 背景時間刻度
-    const tickCount = Math.max(4, Math.min(9, Math.floor(chartW / 90)));
-    for (let i = 0; i <= tickCount; i++) {
-      const t = domainStart + (domainSpan * i) / tickCount;
+    // 歷史區背景時間刻度（線性段）
+    const histTickCount = Math.max(3, Math.min(8, Math.floor(scale.desiredHistPx / 88)));
+    for (let i = 0; i <= histTickCount; i++) {
+      const t = scale.domainStart + (scale.histSpanMs * i) / histTickCount;
       const x = xOf(t);
       parts.push(
         `<line x1="${x}" y1="22" x2="${x}" y2="${chartH - padB + 4}" stroke="#e5e7eb" stroke-dasharray="2,3" />`
@@ -1203,23 +1356,33 @@
 
     // 主時間軸基線
     parts.push(
-      `<line x1="${padL}" y1="${axisY}" x2="${chartW - padR}" y2="${axisY}" stroke="#cbd5e1" stroke-width="2" />`
+      `<line x1="${padL}" y1="${axisY}" x2="${chartW - padR + 12}" y2="${axisY}" stroke="#cbd5e1" stroke-width="2" />`
     );
 
-    const nowX = xOf(nowMs);
-
-    // 預測區間與虛線
-    if (pred && pred.ready && myNum !== null) {
+    // 未來預測區間與動態縮尺標示
+    if (scale.hasFuture && myNum !== null) {
       const minX = xOf(pred.minTs);
       const maxX = xOf(pred.maxTs);
       const etaX = xOf(pred.etaTs);
 
+      // 樂觀～保守綠色區間帶
       parts.push(
-        `<rect x="${minX}" y="${axisY - 14}" width="${Math.max(4, maxX - minX)}" height="28" rx="6" fill="rgba(16, 185, 129, 0.14)" stroke="rgba(16, 185, 129, 0.35)" stroke-dasharray="3,2" />`
+        `<rect x="${minX}" y="${axisY - 14}" width="${Math.max(8, maxX - minX)}" height="28" rx="6" fill="rgba(16, 185, 129, 0.16)" stroke="rgba(16, 185, 129, 0.45)" stroke-dasharray="3,2" />`
       );
       parts.push(
         `<line x1="${nowX}" y1="${axisY}" x2="${etaX}" y2="${axisY}" stroke="#10b981" stroke-width="2" stroke-dasharray="5,4" />`
       );
+
+      // 若未來段經過壓縮，在「現在」與綠色區間之間畫折斷縮尺標記
+      if (scale.futureCompressed && minX - nowX >= 22) {
+        const bx = nowX + Math.min(26, (minX - nowX) * 0.45);
+        parts.push(
+          `<path d="M ${bx - 5} ${axisY + 6} L ${bx - 1} ${axisY - 6} M ${bx + 1} ${axisY + 6} L ${bx + 5} ${axisY - 6}" stroke="#059669" stroke-width="1.6" fill="none" />`
+        );
+        parts.push(
+          `<text x="${bx}" y="${axisY + 18}" text-anchor="middle" fill="#059669" font-size="9.5">縮尺</text>`
+        );
+      }
 
       const lastHigh = events.reduce((m, e) => (e.isLateReturn ? m : Math.max(m, e.num)), events[0].num);
       const alertNum = myNum - leadCount;
@@ -1231,15 +1394,18 @@
           `<strong>🔔 報到提醒點 #${alertNum}</strong><br/>預估時間：${formatTimeHM(alertTs)}`
         );
         parts.push(
-          `<g class="mpvr-marker" data-tip="${alertTip}"><circle cx="${alertX}" cy="${axisY}" r="5.5" fill="#f59e0b" stroke="#ffffff" stroke-width="1.5" /><text x="${alertX}" y="${axisY + 28}" text-anchor="middle" fill="#b45309" font-size="10.5" font-weight="600">報到 #${alertNum}</text></g>`
+          `<g class="mpvr-marker" data-tip="${alertTip}"><circle cx="${alertX}" cy="${axisY}" r="5" fill="#f59e0b" stroke="#ffffff" stroke-width="1.5" /><text x="${alertX}" y="${axisY + 29}" text-anchor="middle" fill="#b45309" font-size="10" font-weight="600">報到#${alertNum}</text></g>`
         );
       }
 
       const etaTip = escapeHtmlAttr(
-        `<strong>🎯 我的號碼 #${myNum}</strong><br/>預估到號：${pred.etaTimeStr}（約 ${pred.expectedMin} 分）<br/>區間：${pred.minMin}~${pred.maxMin} 分`
+        `<strong>🎯 我的號碼 #${myNum}</strong><br/>預估到號：${pred.etaTimeStr}（約 ${pred.expectedMin} 分）<br/>綠色區間：${formatTimeHM(pred.minTs)} ~ ${formatTimeHM(pred.maxTs)}（${pred.minMin}~${pred.maxMin} 分）`
       );
       parts.push(
         `<g class="mpvr-marker" data-tip="${etaTip}"><circle cx="${etaX}" cy="${axisY}" r="7" fill="#10b981" stroke="#ffffff" stroke-width="2" /><text x="${etaX}" y="${axisY - 22}" text-anchor="middle" fill="#047857" font-size="12" font-weight="700">🎯 #${myNum}</text><text x="${etaX}" y="${axisY - 9}" text-anchor="middle" fill="#059669" font-size="10.5">約 ${pred.etaTimeStr}</text></g>`
+      );
+      parts.push(
+        `<text x="${etaX}" y="${chartH - padB + 20}" text-anchor="middle" fill="#059669" font-size="10.5" font-weight="600">${pred.etaTimeStr}</text>`
       );
     }
 
@@ -1262,17 +1428,15 @@
         `<line x1="${x1}" y1="${axisY}" x2="${x2}" y2="${axisY}" stroke="${lineColor}" stroke-width="5" stroke-linecap="round" />`
       );
 
-      // 線段足夠寬時才在線段下方顯示耗時文字，避免重疊
       if (x2 - x1 >= 36 && durSec >= 1) {
         const midX = (x1 + x2) / 2;
-        const durY = axisY + 18;
         parts.push(
-          `<text x="${midX}" y="${durY}" text-anchor="middle" fill="#64748b" font-size="10">${formatDurationShort(durSec)}</text>`
+          `<text x="${midX}" y="${axisY + 18}" text-anchor="middle" fill="#64748b" font-size="10">${formatDurationShort(durSec)}</text>`
         );
       }
     }
 
-    // 防重疊多層標籤配置（最多 4 層，若位置太近自動往上錯開並畫淡色導引線）
+    // 防重疊多層標籤配置
     const tierOffsets = [15, 31, 47, 63];
     const tierLastRightX = tierOffsets.map(() => -Infinity);
 
@@ -1295,7 +1459,6 @@
           : `#${ev.num}`;
       const halfW = numLabel.length * 4.4 + 4;
 
-      // 找第一個不會撞到前一個標籤的層級
       let chosenTier = 0;
       let found = false;
       for (let t = 0; t < tierOffsets.length; t++) {
@@ -1306,7 +1469,6 @@
         }
       }
       if (!found) {
-        // 全部層都較密時，挑最左（空隙最大）的那一層
         chosenTier = tierLastRightX.indexOf(Math.min(...tierLastRightX));
       }
       tierLastRightX[chosenTier] = x + halfW;
@@ -1353,48 +1515,72 @@
     svg.innerHTML = parts.join('');
   }
 
-  function renderVerticalSvg(svg, w, h, events, domainStart, domainSpan, nowMs, myNum, leadCount, pred) {
-    const padT = 28;
+  function renderVerticalSvg(svg, w, h, events, nowMs, myNum, leadCount, pred, hasActiveTarget) {
+    const padT = 26;
     const padB = 34;
-    const axisX = 72;
-    const chartW = Math.max(250, w);
-    const chartH = Math.max(h, events.length * 36 + 180);
+    const axisX = 66;
+    // 嚴格貼合容器寬度，直式絕不產生橫向捲軸
+    const chartW = Math.max(220, w);
 
-    const yOf = (ts) => padT + ((ts - domainStart) / domainSpan) * (chartH - padT - padB);
+    const scale = buildTimelineScale({
+      visibleSpan: h,
+      padStart: padT,
+      padEnd: padB,
+      firstTs: events[0].ts,
+      nowMs,
+      eventCount: events.length,
+      pred,
+      hasActiveTarget,
+      pxPerEvent: 34
+    });
+
+    const chartH = scale.totalCanvasSpan;
+    const yOf = scale.posOf;
+    const nowY = scale.nowPos;
     const parts = [];
 
-    // 水平時間刻度網格
-    const tickCount = Math.max(4, Math.min(9, Math.floor(chartH / 68)));
-    for (let i = 0; i <= tickCount; i++) {
-      const t = domainStart + (domainSpan * i) / tickCount;
+    // 歷史區水平時間刻度網格
+    const histTickCount = Math.max(3, Math.min(9, Math.floor(scale.desiredHistPx / 66)));
+    for (let i = 0; i <= histTickCount; i++) {
+      const t = scale.domainStart + (scale.histSpanMs * i) / histTickCount;
       const y = yOf(t);
       parts.push(
-        `<line x1="${axisX - 8}" y1="${y}" x2="${chartW - 14}" y2="${y}" stroke="#e5e7eb" stroke-dasharray="2,3" />`
+        `<line x1="${axisX - 8}" y1="${y}" x2="${chartW - 10}" y2="${y}" stroke="#e5e7eb" stroke-dasharray="2,3" />`
       );
       parts.push(
-        `<text x="${axisX - 14}" y="${y + 4}" text-anchor="end" fill="#6b7280" font-size="11">${formatTimeHM(t)}</text>`
+        `<text x="${axisX - 12}" y="${y + 4}" text-anchor="end" fill="#6b7280" font-size="11">${formatTimeHM(t)}</text>`
       );
     }
 
     // 主縱軸基線
     parts.push(
-      `<line x1="${axisX}" y1="${padT}" x2="${axisX}" y2="${chartH - padB}" stroke="#cbd5e1" stroke-width="2" />`
+      `<line x1="${axisX}" y1="${padT}" x2="${axisX}" y2="${chartH - padB + 8}" stroke="#cbd5e1" stroke-width="2" />`
     );
 
-    const nowY = yOf(nowMs);
-
-    // 預測區間與虛線
-    if (pred && pred.ready && myNum !== null) {
+    // 未來預測區間與動態縮尺標示
+    let maxPredictedLabelY = nowY;
+    if (scale.hasFuture && myNum !== null) {
       const minY = yOf(pred.minTs);
       const maxY = yOf(pred.maxTs);
       const etaY = yOf(pred.etaTs);
+      maxPredictedLabelY = Math.max(maxY, etaY + 10);
 
       parts.push(
-        `<rect x="${axisX - 14}" y="${minY}" width="28" height="${Math.max(4, maxY - minY)}" rx="6" fill="rgba(16, 185, 129, 0.14)" stroke="rgba(16, 185, 129, 0.35)" stroke-dasharray="3,2" />`
+        `<rect x="${axisX - 14}" y="${minY}" width="28" height="${Math.max(8, maxY - minY)}" rx="6" fill="rgba(16, 185, 129, 0.16)" stroke="rgba(16, 185, 129, 0.45)" stroke-dasharray="3,2" />`
       );
       parts.push(
         `<line x1="${axisX}" y1="${nowY}" x2="${axisX}" y2="${etaY}" stroke="#10b981" stroke-width="2" stroke-dasharray="5,4" />`
       );
+
+      if (scale.futureCompressed && minY - nowY >= 20) {
+        const by = nowY + Math.min(22, (minY - nowY) * 0.45);
+        parts.push(
+          `<path d="M ${axisX - 6} ${by - 3} L ${axisX + 6} ${by - 1} M ${axisX - 6} ${by + 2} L ${axisX + 6} ${by + 4}" stroke="#059669" stroke-width="1.6" fill="none" />`
+        );
+        parts.push(
+          `<text x="${axisX + 16}" y="${by + 3}" fill="#059669" font-size="9.5">縮尺</text>`
+        );
+      }
 
       const lastHigh = events.reduce((m, e) => (e.isLateReturn ? m : Math.max(m, e.num)), events[0].num);
       const alertNum = myNum - leadCount;
@@ -1406,19 +1592,22 @@
           `<strong>🔔 報到提醒點 #${alertNum}</strong><br/>預估時間：${formatTimeHM(alertTs)}`
         );
         parts.push(
-          `<g class="mpvr-marker" data-tip="${alertTip}"><circle cx="${axisX}" cy="${alertY}" r="5.5" fill="#f59e0b" stroke="#ffffff" stroke-width="1.5" /><text x="${axisX + 18}" y="${alertY + 4}" fill="#b45309" font-size="11" font-weight="600">🔔 報到 #${alertNum}（約 ${formatTimeHM(alertTs)}）</text></g>`
+          `<g class="mpvr-marker" data-tip="${alertTip}"><circle cx="${axisX}" cy="${alertY}" r="5" fill="#f59e0b" stroke="#ffffff" stroke-width="1.5" /><text x="${axisX + 18}" y="${alertY + 4}" fill="#b45309" font-size="10.5" font-weight="600">🔔 報到#${alertNum} (${formatTimeHM(alertTs)})</text></g>`
         );
       }
 
       const etaTip = escapeHtmlAttr(
-        `<strong>🎯 我的號碼 #${myNum}</strong><br/>預估到號：${pred.etaTimeStr}（約 ${pred.expectedMin} 分）<br/>區間：${pred.minMin}~${pred.maxMin} 分`
+        `<strong>🎯 我的號碼 #${myNum}</strong><br/>預估到號：${pred.etaTimeStr}（約 ${pred.expectedMin} 分）<br/>綠色區間：${formatTimeHM(pred.minTs)} ~ ${formatTimeHM(pred.maxTs)}（${pred.minMin}~${pred.maxMin} 分）`
       );
       parts.push(
-        `<g class="mpvr-marker" data-tip="${etaTip}"><circle cx="${axisX}" cy="${etaY}" r="7" fill="#10b981" stroke="#ffffff" stroke-width="2" /><text x="${axisX + 18}" y="${etaY + 4}" fill="#047857" font-size="12" font-weight="700">🎯 #${myNum}（約 ${pred.etaTimeStr}）</text></g>`
+        `<g class="mpvr-marker" data-tip="${etaTip}"><circle cx="${axisX}" cy="${etaY}" r="7" fill="#10b981" stroke="#ffffff" stroke-width="2" /><text x="${axisX + 18}" y="${etaY + 4}" fill="#047857" font-size="11.5" font-weight="700">🎯 #${myNum} (約 ${pred.etaTimeStr})</text></g>`
+      );
+      parts.push(
+        `<text x="${axisX - 12}" y="${etaY + 4}" text-anchor="end" fill="#059669" font-size="10.5" font-weight="600">${pred.etaTimeStr}</text>`
       );
     }
 
-    // 號碼間的淡淡看診連線
+    // 號碼間淡淡的看診連線
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
       const nextEv = events[i + 1];
@@ -1435,7 +1624,7 @@
       );
     }
 
-    // 縱軸防重疊標籤排版（當兩號時間接近時，文字往下微調並以淡色導引線連接原點）
+    // 縱軸防重疊標籤排版
     let lastLabelY = -Infinity;
     const minRowHeight = 18;
 
@@ -1484,9 +1673,9 @@
       }
 
       const tag = ev.isLateReturn
-        ? `#${ev.num}（過號回診）`
+        ? `#${ev.num}過`
         : ev.isQuickSkip
-          ? `#${ev.num}（跳過）`
+          ? `#${ev.num}跳`
           : `#${ev.num}`;
       const durText = durSec >= 1 ? ` · ${formatDurationShort(durSec)}` : '';
       group.push(
@@ -1498,13 +1687,13 @@
 
     // 現在時間水平指示線
     parts.push(
-      `<line x1="${axisX - 10}" y1="${nowY}" x2="${chartW - 14}" y2="${nowY}" stroke="rgba(239, 68, 68, 0.45)" stroke-dasharray="3,3" />`
+      `<line x1="${axisX - 10}" y1="${nowY}" x2="${chartW - 10}" y2="${nowY}" stroke="rgba(239, 68, 68, 0.45)" stroke-dasharray="3,3" />`
     );
     parts.push(
-      `<text x="${chartW - 16}" y="${nowY - 4}" text-anchor="end" fill="#dc2626" font-size="10">現在 ${formatTimeHM(nowMs)}</text>`
+      `<text x="${chartW - 12}" y="${nowY - 4}" text-anchor="end" fill="#dc2626" font-size="10">現在 ${formatTimeHM(nowMs)}</text>`
     );
 
-    const finalH = Math.max(chartH, lastLabelY + 30);
+    const finalH = Math.max(chartH, lastLabelY + 26, maxPredictedLabelY + 24);
     svg.setAttribute('width', String(chartW));
     svg.setAttribute('height', String(finalH));
     svg.setAttribute('viewBox', `0 0 ${chartW} ${finalH}`);
@@ -1737,11 +1926,27 @@
       }
       .mpvr-chart-canvas-wrap {
         flex: 1;
-        min-height: 240px;
-        overflow: auto;
+        min-height: 200px;
+        overscroll-behavior: contain;
         border: 1px solid #e2e8f0;
         border-radius: 8px;
         background: #ffffff;
+      }
+      .mpvr-chart-canvas-wrap.mode-horizontal {
+        overflow-x: auto;
+        overflow-y: hidden;
+      }
+      .mpvr-chart-canvas-wrap.mode-vertical {
+        overflow-x: hidden;
+        overflow-y: auto;
+      }
+      .mpvr-follow-btn {
+        background: #10b981 !important;
+        color: #ffffff !important;
+        font-weight: 600;
+      }
+      .mpvr-follow-btn:hover {
+        background: #059669 !important;
       }
       .mpvr-chart-svg {
         display: block;
@@ -2026,7 +2231,7 @@
         <div class="mpvr-header" id="mpvr-header">
           <div class="mpvr-title-wrap">
             <span class="mpvr-dot" id="mpvr-dot"></span>
-            <span>🔊 看診語音報號助手 v1.3</span>
+            <span>🔊 看診語音報號助手 v1.4</span>
           </div>
           <button type="button" class="mpvr-toggle-collapse" id="mpvr-collapse-btn">
             ${config.collapsed ? '展開' : '收合'}
