@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Mainpi 看診進度語音報號助手
 // @namespace    https://github.com/dxgrey/No_Reminder
-// @version      1.0.0
-// @description  在 mainpi.com 看診進度頁選擇監控診間、設定每號提醒或靠近再報與自己的號碼（預設 6 號前提醒報到），號碼變動時自動中文語音報號
+// @version      1.1.0
+// @description  在 mainpi.com 看診進度頁選擇監控診間、設定每號提醒或靠近再報與自己的號碼（預設 6 號前提醒報到），號碼變動時自動中文語音報號，並動態預測看診時間（含歷史學習與每兩號插一過號規則）
 // @author       dxgrey
 // @match        https://www.mainpi.com/query*
 // @downloadURL  https://raw.githubusercontent.com/dxgrey/No_Reminder/main/mainpi-voice-reminder.user.js
@@ -16,9 +16,20 @@
 (function () {
   'use strict';
 
-  const STORAGE_KEY = `mpvr_cfg_${location.pathname}${location.search}`;
+  const PAGE_KEY = `${location.pathname}${location.search}`;
+  const STORAGE_KEY = `mpvr_cfg_${PAGE_KEY}`;
+  const STATS_STORAGE_KEY = `mpvr_stats_${PAGE_KEY}`;
   const POLL_INTERVAL_MS = 2000;
   const MAX_LOGS = 8;
+
+  // 時間預測合理樣本過濾（排除小於 3 秒的異常連跳與大於 45 分鐘的休診間隔）
+  const MIN_VALID_STEP_SEC = 3;
+  const MAX_VALID_STEP_SEC = 2700;
+  const MAX_VALID_JUMP = 10;
+  // 過號插入判斷門檻：單號耗時 >= 基準單人時間的 1.65 倍，視為可能插入 1 位過號
+  const LATE_INSERT_RATIO_MIN = 1.65;
+  const LATE_INSERT_RATIO_MAX = 3.5;
+  const DEFAULT_LATE_SLOT_PROB = 0.35; // 初始「每兩號插一過號」實際有過號回診的先驗機率
 
   const DEFAULT_CONFIG = {
     mode: 'all', // 'all' (每號都語音提醒) | 'near' (靠近再報)
@@ -31,7 +42,17 @@
   };
 
   // Runtime state
-  let config = loadConfig();
+  let config = loadJson(STORAGE_KEY, DEFAULT_CONFIG);
+  config.rooms = { ...(config.rooms || {}) };
+
+  // 歷史統計（跨次開啟網頁持久化保存）
+  // { [roomId]: { normalSec, effectiveSecPerNum, lateInsertProb, totalSamples, recentBaseSamples: number[], updatedAt } }
+  let historyStats = loadJson(STATS_STORAGE_KEY, {});
+
+  // 本次偵測統計（從開啟網頁 / 開始偵測後即時累積）
+  // { [roomId]: { lastNum, lastChangeTs, samples: number[], normalSamples: number[], lateChecks: number, lateHits: number, ewmaNormalSec, ewmaEffectiveSec, sessionLateProb } }
+  let sessionStats = {};
+
   let monitoringActive = false; // 每次載入頁面需由使用者點一次按鈕以解鎖 Chrome 語音自動播放
   let discoveredRooms = []; // [{ id, label, speechName, el, lastRaw, lastNum }]
   let observers = [];
@@ -40,42 +61,272 @@
   let cachedVoices = [];
 
   // ---------- Storage Helpers ----------
-  function loadConfig() {
+  function structuredCloneSafe(obj) {
+    return JSON.parse(JSON.stringify(obj));
+  }
+
+  function loadJson(key, fallback) {
     try {
       let raw = null;
       if (typeof GM_getValue === 'function') {
-        raw = GM_getValue(STORAGE_KEY, null);
+        raw = GM_getValue(key, null);
       } else {
-        raw = localStorage.getItem(STORAGE_KEY);
+        raw = localStorage.getItem(key);
       }
-      if (!raw) return structuredCloneSafe(DEFAULT_CONFIG);
+      if (!raw) return structuredCloneSafe(fallback);
       const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
-      return {
-        ...structuredCloneSafe(DEFAULT_CONFIG),
-        ...parsed,
-        rooms: { ...(parsed.rooms || {}) }
-      };
+      if (fallback && typeof fallback === 'object' && !Array.isArray(fallback)) {
+        return { ...structuredCloneSafe(fallback), ...parsed };
+      }
+      return parsed;
     } catch (err) {
-      console.warn('[MPVR] 讀取設定失敗，使用預設值:', err);
-      return structuredCloneSafe(DEFAULT_CONFIG);
+      console.warn(`[MPVR] 讀取 ${key} 失敗，使用預設值:`, err);
+      return structuredCloneSafe(fallback);
+    }
+  }
+
+  function saveJson(key, value) {
+    try {
+      const serialized = JSON.stringify(value);
+      if (typeof GM_setValue === 'function') {
+        GM_setValue(key, serialized);
+      } else {
+        localStorage.setItem(key, serialized);
+      }
+    } catch (err) {
+      console.warn(`[MPVR] 儲存 ${key} 失敗:`, err);
     }
   }
 
   function saveConfig() {
-    try {
-      const serialized = JSON.stringify(config);
-      if (typeof GM_setValue === 'function') {
-        GM_setValue(STORAGE_KEY, serialized);
-      } else {
-        localStorage.setItem(STORAGE_KEY, serialized);
-      }
-    } catch (err) {
-      console.warn('[MPVR] 儲存設定失敗:', err);
-    }
+    saveJson(STORAGE_KEY, config);
   }
 
-  function structuredCloneSafe(obj) {
-    return JSON.parse(JSON.stringify(obj));
+  function saveHistoryStats() {
+    saveJson(STATS_STORAGE_KEY, historyStats);
+  }
+
+  // ---------- Dynamic ETA Prediction Engine ----------
+  function ensureRoomSessionStats(roomId, currentNum, nowMs) {
+    if (!sessionStats[roomId]) {
+      sessionStats[roomId] = {
+        lastNum: currentNum,
+        lastChangeTs: currentNum !== null ? nowMs : null,
+        samples: [], // 每次跳號換算的「每號耗時（秒）」
+        normalSamples: [], // 推估為「純正常號（無插過號）」的單人耗時
+        lateChecks: 0, // 單號步進觀察次數
+        lateHits: 0, // 偵測到疑似插過號的次數
+        ewmaNormalSec: null,
+        ewmaEffectiveSec: null,
+        sessionLateProb: null
+      };
+    }
+    return sessionStats[roomId];
+  }
+
+  function computeLowerMedian(arr) {
+    if (!arr || !arr.length) return null;
+    const sorted = [...arr].sort((a, b) => a - b);
+    // 取較快的那 60% 之中位數，減少過號雙倍間隔對單人基準時間的拉抬
+    const cutoff = Math.max(1, Math.ceil(sorted.length * 0.6));
+    const sub = sorted.slice(0, cutoff);
+    const mid = Math.floor(sub.length / 2);
+    return sub.length % 2 === 1 ? sub[mid] : (sub[mid - 1] + sub[mid]) / 2;
+  }
+
+  function recordTimingObservation(roomId, oldNum, newNum, nowMs) {
+    const sess = ensureRoomSessionStats(roomId, oldNum, nowMs);
+
+    // 若之前沒有基準時間或號碼不是正向遞增，僅重設基準點
+    if (
+      oldNum === null ||
+      newNum === null ||
+      sess.lastChangeTs === null ||
+      newNum <= oldNum
+    ) {
+      sess.lastNum = newNum;
+      sess.lastChangeTs = nowMs;
+      return;
+    }
+
+    const deltaNum = newNum - oldNum;
+    const deltaSec = (nowMs - sess.lastChangeTs) / 1000;
+
+    // 更新基準點
+    sess.lastNum = newNum;
+    sess.lastChangeTs = nowMs;
+
+    // 過濾異常資料（過短連跳、休診大間隔或一次跳太多號）
+    if (
+      deltaNum <= 0 ||
+      deltaNum > MAX_VALID_JUMP ||
+      deltaSec < MIN_VALID_STEP_SEC ||
+      deltaSec > MAX_VALID_STEP_SEC
+    ) {
+      return;
+    }
+
+    const secPerNum = deltaSec / deltaNum;
+    const hist = historyStats[roomId] || {
+      normalSec: null,
+      effectiveSecPerNum: null,
+      lateInsertProb: DEFAULT_LATE_SLOT_PROB,
+      totalSamples: 0,
+      recentBaseSamples: [],
+      updatedAt: null
+    };
+
+    // 1. 取得目前用來判斷「是否插入過號」的單人基準時間參考值
+    const refPool = [...(hist.recentBaseSamples || []), ...sess.normalSamples];
+    const baseRef =
+      sess.ewmaNormalSec ||
+      computeLowerMedian(refPool) ||
+      hist.normalSec ||
+      secPerNum;
+
+    // 2. 判斷本次跳號是否疑似包含過號插入（僅在單號跳動時判斷最準確）
+    let inferredNormalSec = secPerNum;
+    let isLikelyLateInsert = false;
+
+    if (deltaNum === 1 && baseRef > 0 && (sess.samples.length >= 1 || hist.totalSamples >= 1)) {
+      const ratio = deltaSec / baseRef;
+      sess.lateChecks += 1;
+      if (ratio >= LATE_INSERT_RATIO_MIN && ratio <= LATE_INSERT_RATIO_MAX) {
+        isLikelyLateInsert = true;
+        sess.lateHits += 1;
+        // 該步耗時包含 1 位正常號 + 1 位過號，推估單人時間約為一半
+        inferredNormalSec = deltaSec / 2;
+      }
+
+      // 每兩號才會有 1 個過號插槽，因此「單號遇到插過號的頻率 × 2」即為每個過號插槽實際被使用的機率
+      const rawSlotProb = clamp((sess.lateHits / sess.lateChecks) * 2, 0.05, 1.0);
+      const alphaProb = 0.35;
+      sess.sessionLateProb =
+        sess.sessionLateProb === null
+          ? rawSlotProb
+          : alphaProb * rawSlotProb + (1 - alphaProb) * sess.sessionLateProb;
+
+      // 同步平滑更新歷史過號機率
+      const histProbAlpha = hist.totalSamples < 10 ? 0.25 : 0.12;
+      hist.lateInsertProb = clamp(
+        histProbAlpha * (isLikelyLateInsert ? 1.0 : 0.0) * 2 +
+          (1 - histProbAlpha) * (hist.lateInsertProb ?? DEFAULT_LATE_SLOT_PROB),
+        0.05,
+        0.95
+      );
+    }
+
+    // 3. 更新本次偵測的 EWMA（指數移動平均，近期速度權重較高）
+    const alphaSess = 0.4;
+    sess.samples.push(secPerNum);
+    if (sess.samples.length > 30) sess.samples.shift();
+
+    if (!isLikelyLateInsert) {
+      sess.normalSamples.push(inferredNormalSec);
+      if (sess.normalSamples.length > 30) sess.normalSamples.shift();
+    }
+
+    sess.ewmaEffectiveSec =
+      sess.ewmaEffectiveSec === null
+        ? secPerNum
+        : alphaSess * secPerNum + (1 - alphaSess) * sess.ewmaEffectiveSec;
+
+    sess.ewmaNormalSec =
+      sess.ewmaNormalSec === null
+        ? inferredNormalSec
+        : alphaSess * inferredNormalSec + (1 - alphaSess) * sess.ewmaNormalSec;
+
+    // 4. 更新並持久化歷史統計（作為往後開啟網頁推測的依據）
+    const alphaHist = hist.totalSamples < 8 ? 0.3 : 0.15;
+    hist.effectiveSecPerNum =
+      hist.effectiveSecPerNum === null
+        ? secPerNum
+        : alphaHist * secPerNum + (1 - alphaHist) * hist.effectiveSecPerNum;
+
+    hist.normalSec =
+      hist.normalSec === null
+        ? inferredNormalSec
+        : alphaHist * inferredNormalSec + (1 - alphaHist) * hist.normalSec;
+
+    hist.recentBaseSamples = [...(hist.recentBaseSamples || []), inferredNormalSec].slice(-20);
+    hist.totalSamples = (hist.totalSamples || 0) + 1;
+    hist.updatedAt = nowMs;
+
+    historyStats[roomId] = hist;
+    saveHistoryStats();
+  }
+
+  function predictWaitTime(roomId, remainingNums) {
+    if (remainingNums <= 0) return null;
+
+    const sess = sessionStats[roomId];
+    const hist = historyStats[roomId];
+    const sessCount = sess ? sess.samples.length : 0;
+    const histCount = hist ? hist.totalSamples || 0 : 0;
+
+    // 尚無任何本次或過往數據時，不臆測固定時間
+    if (sessCount === 0 && histCount === 0) {
+      return { ready: false, sessCount: 0, histCount: 0 };
+    }
+
+    // 融合「過往歷史基準」與「本次即時速度」：
+    // 歷史權重最多佔 4 筆等價樣本，讓本次偵測累積 3~5 筆後會以當下看診節奏為主
+    const priorWeight = hist && hist.normalSec ? Math.min(Math.max(histCount - sessCount, 1), 4) : 0;
+    const sessWeight = sessCount > 0 ? sessCount * 1.5 : 0;
+
+    let normalSec;
+    if (sessCount > 0 && priorWeight > 0 && hist.normalSec) {
+      normalSec =
+        (priorWeight * hist.normalSec + sessWeight * sess.ewmaNormalSec) /
+        (priorWeight + sessWeight);
+    } else if (sessCount > 0) {
+      normalSec = sess.ewmaNormalSec;
+    } else {
+      normalSec = hist.normalSec || hist.effectiveSecPerNum;
+    }
+
+    // 融合「過號插槽實際使用機率」（每兩號最多插 1 位過號）
+    const histLateProb = hist && typeof hist.lateInsertProb === 'number'
+      ? hist.lateInsertProb
+      : DEFAULT_LATE_SLOT_PROB;
+    let lateSlotProb = histLateProb;
+    if (sess && sess.sessionLateProb !== null) {
+      const wSess = Math.min(sess.lateChecks, 8);
+      const wHist = Math.min(histCount, 4);
+      lateSlotProb = (wHist * histLateProb + wSess * sess.sessionLateProb) / (wHist + wSess);
+    }
+    lateSlotProb = clamp(lateSlotProb, 0.05, 0.95);
+
+    // 考量診所規則：每兩號最多插一位過號（但過號不一定每次都會回來）
+    const possibleLateSlots = Math.floor(remainingNums / 2);
+    const expectedLatePatients = possibleLateSlots * lateSlotProb;
+
+    const minSec = remainingNums * normalSec; // 樂觀：期間皆無過號回診
+    const expectedSec = (remainingNums + expectedLatePatients) * normalSec; // 動態綜合推估
+    const maxSec = (remainingNums + possibleLateSlots) * normalSec; // 保守：每兩號皆有一位過號
+
+    // 有效均速（換算成每跳 1 個正常號平均耗時，含預期過號）
+    const effectiveMinPerNum = expectedSec / remainingNums / 60;
+
+    return {
+      ready: true,
+      source: sessCount > 0 ? (histCount > sessCount ? 'blended' : 'session') : 'history',
+      sessCount,
+      histCount,
+      expectedMin: Math.max(1, Math.round(expectedSec / 60)),
+      minMin: Math.max(1, Math.round(minSec / 60)),
+      maxMin: Math.max(1, Math.round(maxSec / 60)),
+      etaTimeStr: formatEtaTime(Date.now() + expectedSec * 1000),
+      effectiveMinPerNum,
+      lateSlotProbPct: Math.round(lateSlotProb * 100)
+    };
+  }
+
+  function formatEtaTime(timestampMs) {
+    const d = new Date(timestampMs);
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    return `${hh}:${mm}`;
   }
 
   // ---------- Speech Synthesis ----------
@@ -143,11 +394,11 @@
 
   // ---------- Room Discovery ----------
   function cleanSpeechName(rawLabel, fallbackIndex) {
-    if (!rawLabel) return `第 ${fallbackIndex + 1} 診`;
-    let name = rawLabel
+    if (!rawLabel) return `第${fallbackIndex + 1}診`;
+    const name = rawLabel
       .replace(/[（(][^）)]*[）)]/g, '') // 移除括號內備註，例如 (請提前五號報到)
       .replace(/看診號碼|目前看診|看診進度/g, '')
-      .replace(/\s+/g, ' ')
+      .replace(/\s+/g, '')
       .trim();
     return name || rawLabel.trim();
   }
@@ -158,7 +409,6 @@
       let sibling = row.previousElementSibling;
       let steps = 0;
       while (sibling && steps < 6) {
-        // 若已碰到上一個診間的號碼區塊就停止
         if (sibling.querySelector && sibling.querySelector('span[id^="caller_"]')) {
           break;
         }
@@ -172,7 +422,7 @@
         steps++;
       }
     }
-    return `診間 ${idx + 1}`;
+    return `診間${idx + 1}`;
   }
 
   function parseCallNumber(rawText) {
@@ -187,6 +437,7 @@
   function discoverRooms() {
     const container = document.querySelector('.callnum_box') || document;
     const spans = Array.from(container.querySelectorAll('span[id^="caller_"]'));
+    const nowMs = Date.now();
 
     const prevMap = new Map(discoveredRooms.map((r) => [r.id, r]));
     const rooms = spans.map((el, idx) => {
@@ -197,13 +448,15 @@
       const num = parseCallNumber(rawText);
       const prev = prevMap.get(id);
 
-      // 初始化該診間設定（若尚未存過）
       if (!config.rooms[id]) {
         config.rooms[id] = {
-          selected: idx === 0, // 預設勾選第一個診間
+          selected: idx === 0,
           myNumber: ''
         };
       }
+
+      // 初始化該診間本次偵測基準時間點
+      ensureRoomSessionStats(id, num, nowMs);
 
       return {
         id,
@@ -238,22 +491,20 @@
 
     if (myNum !== null) {
       const diff = myNum - newNum;
-      if (diff === 0) {
-        message = `${room.speechName}，目前看診號碼 ${newNum} 號，已經輪到您的號碼，請立即報到！`;
-        level = 'urgent';
-      } else if (diff > 0 && diff <= leadCount) {
-        message = `${room.speechName}，目前看診號碼 ${newNum} 號，距離您的號碼 ${myNum} 號還有 ${diff} 號，該準備去診所報到了！`;
-        level = 'alert';
+      if (diff >= 0 && diff <= leadCount) {
+        // 接近或到號時
+        message = `${room.speechName}${newNum}號，請到診所報到`;
+        level = diff === 0 ? 'urgent' : 'alert';
       } else if (diff < 0 && diff >= -2) {
         if (config.mode === 'all' || diff === -1) {
-          message = `${room.speechName}，目前看診號碼 ${newNum} 號，您的號碼 ${myNum} 號已過號，請確認報到狀況。`;
+          message = `${room.speechName}${newNum}號，已過號`;
           level = 'warn';
         }
       } else if (config.mode === 'all') {
-        message = `${room.speechName}，目前看診號碼 ${newNum} 號。`;
+        message = `${room.speechName}${newNum}號`;
       }
     } else if (config.mode === 'all') {
-      message = `${room.speechName}，目前看診號碼 ${newNum} 號。`;
+      message = `${room.speechName}${newNum}號`;
     }
 
     if (message) {
@@ -263,13 +514,13 @@
   }
 
   function checkAllRooms(source = 'poll') {
-    // 確保元素仍掛在 DOM 上；若網頁重新渲染節點則重新抓取
     if (discoveredRooms.some((r) => !document.body.contains(r.el))) {
       discoverRooms();
       attachObservers();
       renderRoomList();
     }
 
+    const nowMs = Date.now();
     let anyChanged = false;
     for (const room of discoveredRooms) {
       const rawText = (room.el.textContent || '').trim();
@@ -281,8 +532,9 @@
         room.lastNum = newNum;
         anyChanged = true;
 
-        // 僅在變成有效號碼且與前一次不同時觸發報號
         if (newNum !== null && newNum !== oldNum) {
+          // 無論是否開啟語音，只要頁面開著就持續記錄各診間真實跳號速度
+          recordTimingObservation(room.id, oldNum, newNum, nowMs);
           evaluateRoomChange(room, newNum);
         }
       }
@@ -333,7 +585,7 @@
         box-sizing: border-box;
       }
       .mpvr-card {
-        width: 340px;
+        width: 360px;
         max-width: calc(100vw - 24px);
         max-height: calc(100vh - 32px);
         display: flex;
@@ -429,6 +681,18 @@
       .mpvr-btn-secondary:hover {
         background: #e5e7eb;
       }
+      .mpvr-btn-link {
+        background: none;
+        border: none;
+        padding: 0;
+        color: #6b7280;
+        font-size: 11px;
+        text-decoration: underline;
+        cursor: pointer;
+      }
+      .mpvr-btn-link:hover {
+        color: #dc2626;
+      }
       .mpvr-section {
         border: 1px solid #e5e7eb;
         border-radius: 8px;
@@ -440,12 +704,15 @@
         font-size: 12px;
         color: #4b5563;
         margin-bottom: 6px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
       }
       .mpvr-room-item {
         display: flex;
         flex-direction: column;
-        gap: 4px;
-        padding: 6px 0;
+        gap: 5px;
+        padding: 7px 0;
         border-bottom: 1px dashed #e5e7eb;
       }
       .mpvr-room-item:last-child {
@@ -487,6 +754,25 @@
         padding-left: 20px;
         font-size: 12px;
         color: #4b5563;
+      }
+      .mpvr-eta-box {
+        margin-left: 20px;
+        padding: 5px 8px;
+        border-radius: 6px;
+        background: #eff6ff;
+        border: 1px solid #bfdbfe;
+        color: #1e3a8a;
+        font-size: 11.5px;
+        display: none;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .mpvr-eta-main {
+        font-weight: 600;
+      }
+      .mpvr-eta-meta {
+        font-size: 10.5px;
+        color: #475569;
       }
       .mpvr-num-input {
         width: 72px;
@@ -556,7 +842,7 @@
         width: 100%;
       }
       .mpvr-logs {
-        max-height: 96px;
+        max-height: 92px;
         overflow-y: auto;
         font-size: 11px;
         display: flex;
@@ -609,7 +895,7 @@
         <div class="mpvr-header" id="mpvr-header">
           <div class="mpvr-title-wrap">
             <span class="mpvr-dot" id="mpvr-dot"></span>
-            <span>🔊 看診語音報號助手</span>
+            <span>🔊 看診語音報號助手 v1.1</span>
           </div>
           <button type="button" class="mpvr-toggle-collapse" id="mpvr-collapse-btn">
             ${config.collapsed ? '展開' : '收合'}
@@ -627,7 +913,12 @@
           </div>
 
           <div class="mpvr-section">
-            <div class="mpvr-section-title">1. 選擇監控診間 &amp; 填入我的號碼</div>
+            <div class="mpvr-section-title">
+              <span>1. 選擇監控診間 &amp; 動態時間預測</span>
+              <button type="button" class="mpvr-btn-link" id="mpvr-reset-stats-btn" title="清除本診所累積的歷史看診速度紀錄">
+                重設歷史速度
+              </button>
+            </div>
             <div id="mpvr-room-list"></div>
           </div>
 
@@ -702,6 +993,7 @@
     const collapseBtn = document.getElementById('mpvr-collapse-btn');
     const toggleBtn = document.getElementById('mpvr-toggle-btn');
     const testBtn = document.getElementById('mpvr-test-btn');
+    const resetStatsBtn = document.getElementById('mpvr-reset-stats-btn');
     const leadInput = document.getElementById('mpvr-lead-input');
     const rateInput = document.getElementById('mpvr-rate-input');
     const volInput = document.getElementById('mpvr-vol-input');
@@ -721,18 +1013,24 @@
       updateMonitoringUI();
 
       if (monitoringActive) {
-        // 同步目前各診間基準號碼，避免剛開啟就誤報舊號碼
+        const nowMs = Date.now();
         discoveredRooms.forEach((r) => {
           r.lastRaw = (r.el.textContent || '').trim();
           r.lastNum = parseCallNumber(r.lastRaw);
+          // 若尚未有基準點，從啟用時刻開始記錄
+          const sess = ensureRoomSessionStats(r.id, r.lastNum, nowMs);
+          if (sess.lastChangeTs === null && r.lastNum !== null) {
+            sess.lastNum = r.lastNum;
+            sess.lastChangeTs = nowMs;
+          }
         });
         const selectedNames = discoveredRooms
           .filter((r) => config.rooms[r.id]?.selected)
           .map((r) => r.speechName);
 
         const startMsg = selectedNames.length
-          ? `已啟用語音報號，正在監控 ${selectedNames.join('、')}`
-          : '已啟用語音報號，請勾選至少一個診間';
+          ? `開始監控${selectedNames.join('、')}`
+          : '請勾選至少一個診間';
         speakText(startMsg, { interrupt: true, repeat: 1 });
         addLog(startMsg, 'info');
       } else {
@@ -745,10 +1043,21 @@
       const sampleRoom =
         discoveredRooms.find((r) => config.rooms[r.id]?.selected) || discoveredRooms[0];
       const name = sampleRoom ? sampleRoom.speechName : '一診';
-      const num = sampleRoom && sampleRoom.lastNum !== null ? sampleRoom.lastNum : 25;
-      const sample = `${name}，語音測試，目前看診號碼 ${num} 號，距離您的號碼還有 ${config.leadCount} 號，該準備去診所報到了。`;
+      const num = sampleRoom && sampleRoom.lastNum !== null ? sampleRoom.lastNum : 33;
+      const sample = `${name}${num}號，請到診所報到`;
       speakText(sample, { interrupt: true, repeat: 1 });
-      addLog(`測試語音：${name}（目前 ${num} 號）`, 'info');
+      addLog(`測試語音：${sample}`, 'info');
+    });
+
+    resetStatsBtn.addEventListener('click', () => {
+      if (!confirm('確定要清除本診所過往累積的看診速度歷史資料嗎？')) return;
+      historyStats = {};
+      sessionStats = {};
+      saveHistoryStats();
+      const nowMs = Date.now();
+      discoveredRooms.forEach((r) => ensureRoomSessionStats(r.id, r.lastNum, nowMs));
+      updateRoomBadges();
+      addLog('已重設歷史看診速度紀錄', 'info');
     });
 
     document.querySelectorAll('input[name="mpvr-mode"]').forEach((radio) => {
@@ -819,6 +1128,7 @@
           </label>
           <span class="mpvr-status-tag" data-role="proximity" style="display:none;"></span>
         </div>
+        <div class="mpvr-eta-box" data-role="eta"></div>
       `;
 
       const checkEl = item.querySelector('.mpvr-room-check');
@@ -859,6 +1169,7 @@
 
       const numBadge = item.querySelector('[data-role="num"]');
       const proxTag = item.querySelector('[data-role="proximity"]');
+      const etaBox = item.querySelector('[data-role="eta"]');
       const roomCfg = config.rooms[room.id] || {};
       const myNum = parseCallNumber(roomCfg.myNumber);
 
@@ -875,7 +1186,7 @@
             proxTag.className = 'mpvr-status-tag urgent';
             proxTag.style.display = 'inline-block';
           } else if (diff > 0 && diff <= leadCount) {
-            proxTag.textContent = `剩 ${diff} 號，該報到了`;
+            proxTag.textContent = `剩 ${diff} 號，請報到`;
             proxTag.className = 'mpvr-status-tag alert';
             proxTag.style.display = 'inline-block';
           } else if (diff > leadCount) {
@@ -889,6 +1200,39 @@
           }
         } else {
           proxTag.style.display = 'none';
+        }
+      }
+
+      if (etaBox) {
+        if (myNum !== null && room.lastNum !== null && myNum > room.lastNum) {
+          const diff = myNum - room.lastNum;
+          const pred = predictWaitTime(room.id, diff);
+          etaBox.style.display = 'flex';
+          if (pred && pred.ready) {
+            const srcLabel =
+              pred.source === 'blended'
+                ? `本次 ${pred.sessCount} 筆 + 歷史 ${pred.histCount} 筆`
+                : pred.source === 'session'
+                  ? `本次偵測 ${pred.sessCount} 筆`
+                  : `依過往歷史 ${pred.histCount} 筆`;
+            const rangeText =
+              pred.minMin === pred.maxMin
+                ? `約 ${pred.expectedMin} 分`
+                : `${pred.minMin}~${pred.maxMin} 分`;
+            etaBox.innerHTML = `
+              <div class="mpvr-eta-main">⏱ 預估等待約 ${pred.expectedMin} 分鐘（約 ${pred.etaTimeStr} 到號）</div>
+              <div class="mpvr-eta-meta">
+                區間 ${rangeText}（含過號估 ${pred.lateSlotProbPct}%）｜均速 ${pred.effectiveMinPerNum.toFixed(1)} 分/號｜${srcLabel}
+              </div>
+            `;
+          } else {
+            etaBox.innerHTML = `
+              <div class="mpvr-eta-main">⏱ 動態學習中：等待下一次跳號後開始預測</div>
+              <div class="mpvr-eta-meta">已考量每兩號插一過號規則，累積跳號後將自動保存為往後依據</div>
+            `;
+          }
+        } else {
+          etaBox.style.display = 'none';
         }
       }
     }
@@ -964,7 +1308,6 @@
     startPolling();
     checkAllRooms('init');
 
-    // 若頁面初始診間元素由 AJAX 稍後才插入，延遲再補掃一次
     setTimeout(() => {
       if (discoveredRooms.length === 0) {
         discoverRooms();
