@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Mainpi 看診進度語音報號助手
 // @namespace    https://github.com/dxgrey/No_Reminder
-// @version      1.6.0
-// @description  在 mainpi.com 看診進度頁選擇監控診間、中文自然語音報號、靜音原網頁叮咚聲；提供防重疊可縮放拖曳的動態看診時間軸、星期×診次排班歷史模型、多項邊界防護與 GitHub Gist 雲端自動同步
+// @version      1.7.0
+// @description  在 mainpi.com 看診進度頁選擇監控診間、中文自然語音報號、靜音原網頁叮咚聲；提供防重疊可縮放拖曳的動態看診時間軸、全自動星期×診次排班模型、邊界防護與 GitHub Gist 雲端同步
 // @author       dxgrey
 // @match        https://www.mainpi.com/query*
 // @downloadURL  https://raw.githubusercontent.com/dxgrey/No_Reminder/main/mainpi-voice-reminder.user.js
@@ -123,10 +123,23 @@
     return DAY_KEYS[dateObj.getDay()] || 'mon';
   }
 
-  function inferPeriodFromHour(dateObj = new Date()) {
-    const h = dateObj.getHours();
-    if (h < 12) return 'morning';
-    if (h < 17) return 'afternoon';
+  function inferPeriodFromHour(dateObj = new Date(), currentNum = null) {
+    // 依表定時段（早 08:00-12:00 / 午 15:00-18:00 / 晚 18:30-21:30）全自動判定：
+    // - 14:45 前：必為早診（含熱門醫師超時看到 14:00~14:30）
+    // - 14:45~18:14：必為午診
+    // - 18:15~19:44（午診超時 vs 晚診剛開重疊帶）：換診必從頭計號（1 或 201），
+    //   若開頁時相對號位 >= 35 代表為午診超時，否則為晚診新開診
+    // - 19:45 後：必為晚診
+    const mins = dateObj.getHours() * 60 + dateObj.getMinutes();
+    if (mins < 14 * 60 + 45) return 'morning';
+    if (mins < 18 * 60 + 15) return 'afternoon';
+    if (mins < 19 * 60 + 45) {
+      if (currentNum !== null && Number.isFinite(currentNum) && currentNum > 0) {
+        const posInBlock = ((currentNum - 1) % 100) + 1;
+        if (posInBlock >= 35) return 'afternoon';
+      }
+      return 'evening';
+    }
     return 'evening';
   }
 
@@ -235,12 +248,12 @@
       const sameDay = !data.dateStr || data.dateStr === today;
       const withinTtl = data.updatedAt && now - data.updatedAt < TIMELINE_TTL_MS;
       if (sameDay && withinTtl) {
-        const firstTs =
-          Array.isArray(data.events) && data.events.length ? data.events[0].ts : data.updatedAt;
+        const firstEvt = Array.isArray(data.events) && data.events.length ? data.events[0] : null;
+        const firstTs = firstEvt ? firstEvt.ts : data.updatedAt;
         cleaned[roomId] = {
           dateStr: today,
           dayKey: data.dayKey || getDayKey(new Date(firstTs)),
-          sessionPeriod: data.sessionPeriod || inferPeriodFromHour(new Date(firstTs)),
+          sessionPeriod: data.sessionPeriod || inferPeriodFromHour(new Date(firstTs), firstEvt ? firstEvt.num : null),
           isClosed: Boolean(data.isClosed),
           highWaterMark: data.highWaterMark ?? null,
           lateList: normalizeLateList(data.lateList, data.updatedAt || now),
@@ -712,7 +725,7 @@
       timelineStore[roomId] = {
         dateStr: today,
         dayKey: getDayKey(new Date(nowMs)),
-        sessionPeriod: inferPeriodFromHour(new Date(nowMs)),
+        sessionPeriod: inferPeriodFromHour(new Date(nowMs), currentNum),
         isClosed: currentNum === null,
         highWaterMark: currentNum,
         lateList: [],
@@ -728,8 +741,11 @@
 
     if (!existing.dayKey) existing.dayKey = getDayKey(new Date(nowMs));
     if (!existing.sessionPeriod) {
-      const firstTs = existing.events.length ? existing.events[0].ts : nowMs;
-      existing.sessionPeriod = inferPeriodFromHour(new Date(firstTs));
+      const firstEvt = existing.events.length ? existing.events[0] : null;
+      existing.sessionPeriod = inferPeriodFromHour(
+        new Date(firstEvt ? firstEvt.ts : nowMs),
+        firstEvt ? firstEvt.num : currentNum
+      );
     }
 
     if (currentNum === null) {
@@ -738,9 +754,9 @@
     }
 
     if (existing.isClosed) {
-      // 由休診（--）重新開診，視為新診段開始
+      // 由休診（--）重新開診，視為新診段開始（換診段號碼一定從頭）
       existing.isClosed = false;
-      existing.sessionPeriod = inferPeriodFromHour(new Date(nowMs));
+      existing.sessionPeriod = inferPeriodFromHour(new Date(nowMs), currentNum);
       existing.highWaterMark = currentNum;
       existing.lateList = [];
       existing.events = [
@@ -752,7 +768,7 @@
     }
 
     if (gapExpired && existing.highWaterMark !== null && currentNum < existing.highWaterMark) {
-      existing.sessionPeriod = inferPeriodFromHour(new Date(nowMs));
+      existing.sessionPeriod = inferPeriodFromHour(new Date(nowMs), currentNum);
     }
 
     const lastEvt = existing.events[existing.events.length - 1];
@@ -789,7 +805,7 @@
       timelineStore[roomId] = {
         dateStr: today,
         dayKey: getDayKey(new Date(nowMs)),
-        sessionPeriod: inferPeriodFromHour(new Date(nowMs)),
+        sessionPeriod: inferPeriodFromHour(new Date(nowMs), newNum),
         isClosed: false,
         highWaterMark: newNum,
         lateList: [],
@@ -859,10 +875,24 @@
 
     if (tl.highWaterMark === null) {
       tl.highWaterMark = newNum;
-      tl.sessionPeriod = inferPeriodFromHour(new Date(nowMs));
+      tl.sessionPeriod = inferPeriodFromHour(new Date(nowMs), newNum);
     } else if (newNum < tl.highWaterMark) {
-      if (tl.highWaterMark - newNum > 80 || gapSec > MAX_VALID_STEP_SEC) {
-        tl.sessionPeriod = inferPeriodFromHour(new Date(nowMs));
+      // 換診段開診時號碼會從頭起算（例如 84 -> 1 或 260 -> 201）：
+      // 僅在「已中斷 > 45 分鐘」或「處於午/晚診開診交界時段且號碼歸回前 5 號」時才判定換診，
+      // 避免正常看診中途較前面的過號（如 #8）回診被誤判成換診重設！
+      const nowDate = new Date(nowMs);
+      const mins = nowDate.getHours() * 60 + nowDate.getMinutes();
+      const inHandoffWindow =
+        (mins >= 14 * 60 + 45 && mins <= 15 * 60 + 30) ||
+        (mins >= 18 * 60 + 15 && mins <= 19 * 60 + 45);
+      const newPosInBlock = ((newNum - 1) % 100) + 1;
+      const highPosInBlock = ((tl.highWaterMark - 1) % 100) + 1;
+      const looksLikeSessionReset =
+        gapSec > MAX_VALID_STEP_SEC ||
+        (inHandoffWindow && highPosInBlock >= 30 && newPosInBlock <= 5);
+
+      if (looksLikeSessionReset) {
+        tl.sessionPeriod = inferPeriodFromHour(new Date(nowMs), newNum);
         tl.highWaterMark = newNum;
         tl.lateList = [];
         tl.events = [];
@@ -872,7 +902,7 @@
       }
     } else if (newNum > tl.highWaterMark) {
       if (gapSec > MAX_VALID_STEP_SEC) {
-        tl.sessionPeriod = inferPeriodFromHour(new Date(nowMs));
+        tl.sessionPeriod = inferPeriodFromHour(new Date(nowMs), newNum);
       }
       advancedNormalBy = newNum - tl.highWaterMark;
       if (!fromReload && advancedNormalBy > 1 && advancedNormalBy <= 15) {
@@ -1682,14 +1712,7 @@
         <div class="mpvr-chart-body">
           <div class="mpvr-chart-top-row">
             <div class="mpvr-chart-tabs" id="mpvr-chart-tabs"></div>
-            <label class="mpvr-period-wrap" title="系統依星期與開診時間連續判定排班診次；若中午過後才開頁可手動切換">
-              <span id="mpvr-day-label"></span>
-              <select id="mpvr-period-select" class="mpvr-period-select">
-                <option value="morning">早診</option>
-                <option value="afternoon">午診</option>
-                <option value="evening">晚診</option>
-              </select>
-            </label>
+            <span id="mpvr-slot-badge" class="mpvr-slot-badge" title="依表定早(08:00)/午(15:00)/晚(18:30)診與號碼連續性自動判定排班時段"></span>
           </div>
 
           <div class="mpvr-late-bar" id="mpvr-late-bar">
@@ -1725,7 +1748,6 @@
     const wrap = document.getElementById('mpvr-chart-canvas-wrap');
     const card = document.getElementById('mpvr-chart-card');
     const followBtn = document.getElementById('mpvr-follow-btn');
-    const periodSelect = document.getElementById('mpvr-period-select');
     const clearLateBtn = document.getElementById('mpvr-clear-late-btn');
 
     const updateFollowBtnUI = () => {
@@ -1839,18 +1861,6 @@
       setChartZoom(config.chartZoom + 0.2);
     });
 
-    periodSelect.addEventListener('change', () => {
-      const room =
-        discoveredRooms.find((r) => r.id === config.chartRoomId) || discoveredRooms[0];
-      if (!room) return;
-      const tl = ensureRoomTimeline(room.id, room.lastNum, Date.now());
-      tl.sessionPeriod = periodSelect.value;
-      saveTimelineStore();
-      updateRoomBadges();
-      renderTimelineChart();
-      addLog(`${room.speechName}診次已切換為「${PERIOD_LABELS[periodSelect.value]}」`, 'info');
-    });
-
     document.getElementById('mpvr-orient-btn').addEventListener('click', () => {
       config.chartOrientation =
         config.chartOrientation === 'horizontal' ? 'vertical' : 'horizontal';
@@ -1928,8 +1938,7 @@
     const lateChips = document.getElementById('mpvr-late-chips');
     const clearLateBtn = document.getElementById('mpvr-clear-late-btn');
     const summaryEl = document.getElementById('mpvr-chart-summary');
-    const periodSelect = document.getElementById('mpvr-period-select');
-    const dayLabelEl = document.getElementById('mpvr-day-label');
+    const slotBadgeEl = document.getElementById('mpvr-slot-badge');
     if (!svg || !wrap) return;
 
     const room =
@@ -1948,17 +1957,14 @@
 
     const tl = timelineStore[room.id] || {
       dayKey: getDayKey(new Date()),
-      sessionPeriod: inferPeriodFromHour(new Date()),
+      sessionPeriod: inferPeriodFromHour(new Date(), room.lastNum),
       isClosed: room.lastNum === null,
       highWaterMark: room.lastNum,
       lateList: [],
       events: []
     };
-    if (periodSelect && tl.sessionPeriod) {
-      periodSelect.value = tl.sessionPeriod;
-    }
-    if (dayLabelEl) {
-      dayLabelEl.textContent = `${DAY_LABELS[tl.dayKey] || ''}`;
+    if (slotBadgeEl) {
+      slotBadgeEl.textContent = `${DAY_LABELS[tl.dayKey] || ''}${PERIOD_LABELS[tl.sessionPeriod] || ''}`;
     }
 
     const roomCfg = config.rooms[room.id] || {};
@@ -2697,22 +2703,16 @@
         border-color: #2563eb;
         color: #ffffff;
       }
-      .mpvr-period-wrap {
+      .mpvr-slot-badge {
         display: inline-flex;
         align-items: center;
-        gap: 4px;
-        font-size: 11.5px;
-        color: #475569;
-        margin: 0;
-        font-weight: 600;
-      }
-      .mpvr-period-select {
-        padding: 2px 6px;
-        border: 1px solid #cbd5e1;
-        border-radius: 6px;
-        font-size: 11.5px;
-        background: #ffffff;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: #e2e8f0;
         color: #1e293b;
+        font-size: 11.5px;
+        font-weight: 700;
+        white-space: nowrap;
       }
       .mpvr-late-bar {
         display: flex;
@@ -3116,7 +3116,7 @@
         <div class="mpvr-header" id="mpvr-header">
           <div class="mpvr-title-wrap">
             <span class="mpvr-dot" id="mpvr-dot"></span>
-            <span>🔊 看診語音報號助手 v1.6</span>
+            <span>🔊 看診語音報號助手 v1.7</span>
           </div>
           <button type="button" class="mpvr-toggle-collapse" id="mpvr-collapse-btn">
             ${config.collapsed ? '展開' : '收合'}
