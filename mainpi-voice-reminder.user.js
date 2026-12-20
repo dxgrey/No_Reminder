@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Mainpi 看診進度語音報號助手
 // @namespace    https://github.com/dxgrey/No_Reminder
-// @version      1.5.1
-// @description  在 mainpi.com 看診進度頁選擇監控診間、中文自然語音報號、靜音原網頁叮咚聲；提供防重疊可縮放拖曳的動態看診時間軸、分時段歷史學習模型與 GitHub Gist 雲端自動同步
+// @version      1.6.0
+// @description  在 mainpi.com 看診進度頁選擇監控診間、中文自然語音報號、靜音原網頁叮咚聲；提供防重疊可縮放拖曳的動態看診時間軸、星期×診次排班歷史模型、多項邊界防護與 GitHub Gist 雲端自動同步
 // @author       dxgrey
 // @match        https://www.mainpi.com/query*
 // @downloadURL  https://raw.githubusercontent.com/dxgrey/No_Reminder/main/mainpi-voice-reminder.user.js
@@ -22,17 +22,25 @@
   const CONFIG_KEY = 'mpvr_cfg_global_v2';
   const STATS_KEY = 'mpvr_stats_global_v2';
   const TIMELINE_KEY = 'mpvr_timeline_global_v2';
-  const CLOUD_CFG_KEY = 'mpvr_cloud_cfg_v1'; // 獨立保存，絕不隨統計資料上傳
+  const CLOUD_CFG_KEY = 'mpvr_cloud_cfg_v1';
+  const VOICE_LOCK_KEY = 'mpvr_voice_owner_tab_v1';
 
+  const TAB_ID = `tab_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const POLL_INTERVAL_MS = 2000;
+  const THROTTLE_GAP_MS = 20000; // 超過 20 秒未輪詢代表分頁曾被瀏覽器節流或凍結
   const MAX_LOGS = 8;
   const TIMELINE_TTL_MS = 8 * 60 * 60 * 1000;
-  const CLOUD_SYNC_DEBOUNCE_MS = 3 * 60 * 1000; // 有新跳號後 3 分鐘自動防抖同步至 Gist
+  const LATE_EXPIRE_MS = 90 * 60 * 1000; // 過號列表 90 分鐘未出現自動移出
+  const CLOUD_SYNC_DEBOUNCE_MS = 3 * 60 * 1000;
 
-  // 時間預測與過號判斷參數
+  // 時間預測與邊界防護參數
   const QUICK_SKIP_SEC = 15;
+  const MISCLICK_UNDO_SEC = 12; // 進 1 號後 12 秒內退回上一號視為誤按退號
   const MIN_VALID_CONSULT_SEC = 15;
   const MAX_VALID_STEP_SEC = 2700; // 45 分鐘以上視為跨診次休診
+  const OUTLIER_ABS_SEC = 1200; // 單號超過 20 分鐘（或基準 4.5 倍）視為醫師暫離離群值
+  const OUTLIER_RATIO = 4.5;
+  const STALL_WARN_MS = 15 * 60 * 1000; // 開診中超過 15 分鐘無變動時提醒檢查
   const MAX_VALID_JUMP = 10;
   const LATE_INSERT_RATIO_MIN = 1.65;
   const LATE_INSERT_RATIO_MAX = 3.5;
@@ -44,8 +52,19 @@
     evening: '晚診'
   };
 
+  const DAY_KEYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+  const DAY_LABELS = {
+    sun: '週日',
+    mon: '週一',
+    tue: '週二',
+    wed: '週三',
+    thu: '週四',
+    fri: '週五',
+    sat: '週六'
+  };
+
   const DEFAULT_CONFIG = {
-    mode: 'all', // 'all' | 'near'
+    mode: 'all',
     leadCount: 6,
     rate: 1.0,
     volume: 1.0,
@@ -53,11 +72,11 @@
     mutePageAudio: true,
     collapsed: false,
     chartCollapsed: false,
-    chartOrientation: 'horizontal', // 'horizontal' | 'vertical'
-    chartZoom: 1.0, // 0.4 ~ 3.0
+    chartOrientation: 'horizontal',
+    chartZoom: 1.0,
     chartRoomId: '',
     cloudSectionOpen: false,
-    rooms: {} // { [roomId]: { selected: boolean, myNumber: string } }
+    rooms: {}
   };
 
   const DEFAULT_CLOUD_CONFIG = {
@@ -86,6 +105,9 @@
   let cachedVoices = [];
   let chartAutoFollow = true;
   let applyDomAudioMute = () => {};
+  let lastPollTickTs = Date.now();
+  let lastAnyRoomChangeTs = Date.now();
+  let lastSpeakStartTs = 0;
 
   // ---------- Storage Helpers & Migration ----------
   function structuredCloneSafe(obj) {
@@ -95,6 +117,10 @@
   function getTodayDateStr() {
     const d = new Date();
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  function getDayKey(dateObj = new Date()) {
+    return DAY_KEYS[dateObj.getDay()] || 'mon';
   }
 
   function inferPeriodFromHour(dateObj = new Date()) {
@@ -179,6 +205,19 @@
     return legacy;
   }
 
+  function normalizeLateList(rawList, fallbackTs) {
+    if (!Array.isArray(rawList)) return [];
+    const map = new Map();
+    for (const item of rawList) {
+      if (typeof item === 'number' && Number.isFinite(item)) {
+        map.set(item, { num: item, addedAt: fallbackTs });
+      } else if (item && typeof item === 'object' && Number.isFinite(item.num)) {
+        map.set(item.num, { num: item.num, addedAt: item.addedAt || fallbackTs });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.num - b.num);
+  }
+
   function loadAndMigrateTimelineStore() {
     const raw =
       loadJsonRaw(TIMELINE_KEY) ||
@@ -200,9 +239,11 @@
           Array.isArray(data.events) && data.events.length ? data.events[0].ts : data.updatedAt;
         cleaned[roomId] = {
           dateStr: today,
+          dayKey: data.dayKey || getDayKey(new Date(firstTs)),
           sessionPeriod: data.sessionPeriod || inferPeriodFromHour(new Date(firstTs)),
+          isClosed: Boolean(data.isClosed),
           highWaterMark: data.highWaterMark ?? null,
-          lateList: Array.isArray(data.lateList) ? data.lateList : [],
+          lateList: normalizeLateList(data.lateList, data.updatedAt || now),
           events: Array.isArray(data.events) ? data.events : [],
           updatedAt: data.updatedAt
         };
@@ -228,6 +269,42 @@
     saveJson(TIMELINE_KEY, timelineStore);
   }
 
+  // ---------- Multi-Tab Voice Lock (Anti-Echo) ----------
+  function claimVoiceLock() {
+    try {
+      const now = Date.now();
+      const raw = localStorage.getItem(VOICE_LOCK_KEY);
+      if (raw) {
+        const prev = JSON.parse(raw);
+        if (prev && prev.tabId !== TAB_ID && now - (prev.ts || 0) < 12000) {
+          addLog('⚠️ 偵測到另一個分頁也開啟了語音報號，建議關閉其中一個避免回音', 'warn');
+        }
+      }
+      localStorage.setItem(VOICE_LOCK_KEY, JSON.stringify({ tabId: TAB_ID, ts: now }));
+    } catch (_) {}
+  }
+
+  function refreshVoiceLockIfActive() {
+    if (!monitoringActive) return;
+    try {
+      localStorage.setItem(VOICE_LOCK_KEY, JSON.stringify({ tabId: TAB_ID, ts: Date.now() }));
+    } catch (_) {}
+  }
+
+  function releaseVoiceLock() {
+    try {
+      const raw = localStorage.getItem(VOICE_LOCK_KEY);
+      if (raw) {
+        const prev = JSON.parse(raw);
+        if (prev && prev.tabId === TAB_ID) {
+          localStorage.removeItem(VOICE_LOCK_KEY);
+        }
+      }
+    } catch (_) {}
+  }
+
+  window.addEventListener('beforeunload', releaseVoiceLock);
+
   // ---------- Cloud Sync (GitHub Gist) & JSON Export/Import ----------
   function mergeBucket(localB, remoteB) {
     if (!localB) return remoteB ? structuredCloneSafe(remoteB) : null;
@@ -241,12 +318,10 @@
     const lTs = Number(localB.updatedAt) || 0;
     const rTs = Number(remoteB.updatedAt) || 0;
 
-    // 若兩邊完全同時間戳則取樣本較多者
     if (lTs === rTs) {
       return structuredCloneSafe(lCount >= rCount ? localB : remoteB);
     }
 
-    // 加權融合兩邊的模型參數，避免多裝置覆寫遺失
     const totalW = lCount + rCount;
     const blend = (lv, rv, fallback) => {
       if (lv == null && rv == null) return fallback;
@@ -285,15 +360,27 @@
       const l = localStats && localStats[roomId];
       const r = remoteStats && remoteStats[roomId];
       const base = mergeBucket(l, r) || {};
+
       const periods = {};
       for (const p of ['morning', 'afternoon', 'evening']) {
         const lp = l && l.periods && l.periods[p];
         const rp = r && r.periods && r.periods[p];
-        if (lp || rp) {
-          periods[p] = mergeBucket(lp, rp);
-        }
+        if (lp || rp) periods[p] = mergeBucket(lp, rp);
       }
       base.periods = periods;
+
+      const slots = {};
+      const slotKeys = new Set([
+        ...Object.keys((l && l.slots) || {}),
+        ...Object.keys((r && r.slots) || {})
+      ]);
+      for (const sk of slotKeys) {
+        const ls = l && l.slots && l.slots[sk];
+        const rs = r && r.slots && r.slots[sk];
+        if (ls || rs) slots[sk] = mergeBucket(ls, rs);
+      }
+      base.slots = slots;
+
       merged[roomId] = base;
     }
     return merged;
@@ -367,7 +454,6 @@
           if (!silent) updateCloudStatusUI('⚠️ 請填入 Gist ID 或點擊「建立並同步」');
           return;
         }
-        // 自動建立私密（Secret）Gist
         const created = await gmRequestJson({
           method: 'POST',
           url: 'https://api.github.com/gists',
@@ -378,7 +464,7 @@
             files: {
               [filename]: {
                 content: JSON.stringify(
-                  { schemaVersion: 2, updatedAt: Date.now(), historyStats },
+                  { schemaVersion: 3, updatedAt: Date.now(), historyStats },
                   null,
                   2
                 )
@@ -396,7 +482,6 @@
         return;
       }
 
-      // 1. 先拉取雲端 Gist 並與本機智慧合併
       const remoteGist = await gmRequestJson({
         method: 'GET',
         url: `https://api.github.com/gists/${encodeURIComponent(gistId)}`,
@@ -415,11 +500,10 @@
             renderTimelineChart();
           }
         } catch (parseErr) {
-          console.warn('[MPVR] 雲端 Gist 內容非有效 JSON，將以本機資料覆寫:', parseErr);
+          console.warn('[MPVR] 雲端 Gist 內容非有效 JSON:', parseErr);
         }
       }
 
-      // 2. 將合併後的最新模型推回 Gist
       await gmRequestJson({
         method: 'PATCH',
         url: `https://api.github.com/gists/${encodeURIComponent(gistId)}`,
@@ -428,7 +512,7 @@
           files: {
             [filename]: {
               content: JSON.stringify(
-                { schemaVersion: 2, updatedAt: Date.now(), historyStats },
+                { schemaVersion: 3, updatedAt: Date.now(), historyStats },
                 null,
                 2
               )
@@ -459,7 +543,7 @@
 
   function exportHistoryJson() {
     const payload = {
-      schemaVersion: 2,
+      schemaVersion: 3,
       exportedAt: new Date().toISOString(),
       historyStats
     };
@@ -557,29 +641,84 @@
     return String(n);
   }
 
-  // ---------- Timeline & Continuous Session Period Tracking ----------
-  function getRoomPeriod(roomId) {
+  // ---------- Timeline, Session Period & Edge-Case Guards ----------
+  function getRoomSlotInfo(roomId) {
     const tl = timelineStore[roomId];
-    if (tl && tl.sessionPeriod && PERIOD_LABELS[tl.sessionPeriod]) {
-      return tl.sessionPeriod;
+    const dayKey = (tl && tl.dayKey) || getDayKey(new Date());
+    const period =
+      tl && tl.sessionPeriod && PERIOD_LABELS[tl.sessionPeriod]
+        ? tl.sessionPeriod
+        : inferPeriodFromHour(new Date());
+    return {
+      dayKey,
+      period,
+      slotKey: `${dayKey}_${period}`,
+      slotLabel: `${DAY_LABELS[dayKey] || ''}${PERIOD_LABELS[period] || ''}`,
+      periodLabel: PERIOD_LABELS[period] || ''
+    };
+  }
+
+  function pruneExpiredLateList(tl, nowMs) {
+    if (!tl || !Array.isArray(tl.lateList)) return;
+    const beforeLen = tl.lateList.length;
+    tl.lateList = tl.lateList.filter((item) => nowMs - (item.addedAt || nowMs) < LATE_EXPIRE_MS);
+    if (tl.lateList.length !== beforeLen) {
+      saveTimelineStore();
     }
-    return inferPeriodFromHour(new Date());
+  }
+
+  function addLateNumber(tl, num, nowMs) {
+    if (!tl.lateList.some((x) => x.num === num)) {
+      tl.lateList.push({ num, addedAt: nowMs });
+      tl.lateList.sort((a, b) => a.num - b.num);
+    }
+  }
+
+  function removeLateNumber(tl, num) {
+    const idx = tl.lateList.findIndex((x) => x.num === num);
+    if (idx !== -1) {
+      tl.lateList.splice(idx, 1);
+      return true;
+    }
+    return false;
+  }
+
+  function markRoomSessionClosed(roomId, nowMs) {
+    const tl = timelineStore[roomId];
+    if (!tl) return;
+    if (!tl.isClosed) {
+      const prevEvt = tl.events[tl.events.length - 1];
+      if (prevEvt && prevEvt.durationSec === null) {
+        const dur = Math.max(0, (nowMs - prevEvt.ts) / 1000);
+        prevEvt.durationSec = dur <= MAX_VALID_STEP_SEC ? dur : null;
+      }
+      tl.isClosed = true;
+      tl.updatedAt = nowMs;
+      saveTimelineStore();
+    }
+    if (sessionStats[roomId]) {
+      sessionStats[roomId].lastNum = null;
+      sessionStats[roomId].lastChangeTs = null;
+    }
   }
 
   function ensureRoomTimeline(roomId, currentNum, nowMs) {
     const today = getTodayDateStr();
     const existing = timelineStore[roomId];
-    const gapExpired = existing && existing.updatedAt && nowMs - existing.updatedAt > MAX_VALID_STEP_SEC * 1000;
+    const gapExpired =
+      existing && existing.updatedAt && nowMs - existing.updatedAt > MAX_VALID_STEP_SEC * 1000;
 
     if (!existing || existing.dateStr !== today) {
       timelineStore[roomId] = {
         dateStr: today,
+        dayKey: getDayKey(new Date(nowMs)),
         sessionPeriod: inferPeriodFromHour(new Date(nowMs)),
+        isClosed: currentNum === null,
         highWaterMark: currentNum,
         lateList: [],
         events:
           currentNum !== null
-            ? [{ num: currentNum, ts: nowMs, isLateReturn: false, isQuickSkip: false, durationSec: null }]
+            ? [{ num: currentNum, ts: nowMs, isLateReturn: false, isQuickSkip: false, isOutlier: false, durationSec: null }]
             : [],
         updatedAt: nowMs
       };
@@ -587,61 +726,117 @@
       return timelineStore[roomId];
     }
 
-    // 同一天但超過 45 分鐘無任何紀錄，視為新診次開始（但保留同日先前時間軸供查閱）
-    if (gapExpired && currentNum !== null && existing.highWaterMark !== null && currentNum < existing.highWaterMark) {
-      existing.sessionPeriod = inferPeriodFromHour(new Date(nowMs));
-    } else if (!existing.sessionPeriod) {
+    if (!existing.dayKey) existing.dayKey = getDayKey(new Date(nowMs));
+    if (!existing.sessionPeriod) {
       const firstTs = existing.events.length ? existing.events[0].ts : nowMs;
       existing.sessionPeriod = inferPeriodFromHour(new Date(firstTs));
     }
 
-    if (currentNum !== null) {
-      const lastEvt = existing.events[existing.events.length - 1];
-      if (!lastEvt) {
-        existing.events.push({ num: currentNum, ts: nowMs, isLateReturn: false, isQuickSkip: false, durationSec: null });
-        existing.highWaterMark = currentNum;
-        existing.updatedAt = nowMs;
-        saveTimelineStore();
-      } else if (lastEvt.num !== currentNum) {
-        // 頁面剛載入／重整時發現號碼已變動：因未親眼目睹切換瞬間，不可誤判為瞬間過號
-        recordTimelineEvent(roomId, currentNum, nowMs, { fromReload: true });
-      }
+    if (currentNum === null) {
+      markRoomSessionClosed(roomId, nowMs);
+      return existing;
+    }
+
+    if (existing.isClosed) {
+      // 由休診（--）重新開診，視為新診段開始
+      existing.isClosed = false;
+      existing.sessionPeriod = inferPeriodFromHour(new Date(nowMs));
+      existing.highWaterMark = currentNum;
+      existing.lateList = [];
+      existing.events = [
+        { num: currentNum, ts: nowMs, isLateReturn: false, isQuickSkip: false, isOutlier: false, durationSec: null }
+      ];
+      existing.updatedAt = nowMs;
+      saveTimelineStore();
+      return existing;
+    }
+
+    if (gapExpired && existing.highWaterMark !== null && currentNum < existing.highWaterMark) {
+      existing.sessionPeriod = inferPeriodFromHour(new Date(nowMs));
+    }
+
+    const lastEvt = existing.events[existing.events.length - 1];
+    if (!lastEvt) {
+      existing.events.push({
+        num: currentNum,
+        ts: nowMs,
+        isLateReturn: false,
+        isQuickSkip: false,
+        isOutlier: false,
+        durationSec: null
+      });
+      existing.highWaterMark = currentNum;
+      existing.updatedAt = nowMs;
+      saveTimelineStore();
+    } else if (lastEvt.num !== currentNum) {
+      recordTimelineEvent(roomId, currentNum, nowMs, { fromReload: true });
     }
     return existing;
   }
 
   function recordTimelineEvent(roomId, newNum, nowMs, options = {}) {
-    const fromReload = Boolean(options && options.fromReload);
+    const fromReload = Boolean(options && (options.fromReload || options.fromThrottled));
     if (newNum === null) {
-      return { isLateReturn: false, prevWasQuickSkip: false, advancedNormalBy: 0 };
+      markRoomSessionClosed(roomId, nowMs);
+      return { isLateReturn: false, prevWasQuickSkip: false, isMisclickUndo: false, advancedNormalBy: 0 };
     }
 
     const today = getTodayDateStr();
-    if (!timelineStore[roomId] || timelineStore[roomId].dateStr !== today) {
+    const existing = timelineStore[roomId];
+
+    // 若原本為休診狀態（--），現在出現有效號碼代表新診段開診
+    if (!existing || existing.dateStr !== today || existing.isClosed) {
       timelineStore[roomId] = {
         dateStr: today,
+        dayKey: getDayKey(new Date(nowMs)),
         sessionPeriod: inferPeriodFromHour(new Date(nowMs)),
+        isClosed: false,
         highWaterMark: newNum,
         lateList: [],
-        events: [{ num: newNum, ts: nowMs, isLateReturn: false, isQuickSkip: false, durationSec: null }],
+        events: [{ num: newNum, ts: nowMs, isLateReturn: false, isQuickSkip: false, isOutlier: false, durationSec: null }],
         updatedAt: nowMs
       };
       saveTimelineStore();
-      return { isLateReturn: false, prevWasQuickSkip: false, advancedNormalBy: 0 };
+      return { isLateReturn: false, prevWasQuickSkip: false, isMisclickUndo: false, advancedNormalBy: 0 };
     }
 
-    const tl = timelineStore[roomId];
+    const tl = existing;
     const prevEvt = tl.events[tl.events.length - 1];
     if (prevEvt && prevEvt.num === newNum) {
-      return { isLateReturn: false, prevWasQuickSkip: false, advancedNormalBy: 0 };
+      return { isLateReturn: false, prevWasQuickSkip: false, isMisclickUndo: false, advancedNormalBy: 0 };
+    }
+
+    const gapSec = prevEvt ? Math.max(0, (nowMs - prevEvt.ts) / 1000) : 0;
+
+    // 邊界防護 #2：護士誤按前進 1 號後 12 秒內立刻退回（例如 45 -> 46 -> 45）
+    const prevPrevEvt = tl.events.length >= 2 ? tl.events[tl.events.length - 2] : null;
+    if (
+      !fromReload &&
+      prevEvt &&
+      prevPrevEvt &&
+      !prevEvt.isLateReturn &&
+      prevEvt.num === prevPrevEvt.num + 1 &&
+      newNum === prevPrevEvt.num &&
+      gapSec <= MISCLICK_UNDO_SEC
+    ) {
+      tl.events.pop(); // 移除誤按的那筆 46
+      prevPrevEvt.durationSec = null; // 45 恢復為進行中
+      prevPrevEvt.isQuickSkip = false;
+      removeLateNumber(tl, prevPrevEvt.num);
+      tl.highWaterMark = tl.events.reduce(
+        (m, e) => (e.isLateReturn ? m : Math.max(m, e.num)),
+        newNum
+      );
+      tl.updatedAt = nowMs;
+      saveTimelineStore();
+      addLog(`偵測到誤按退號（#${prevEvt.num} → #${newNum}），已自動修正`, 'info');
+      return { isLateReturn: false, prevWasQuickSkip: false, isMisclickUndo: true, advancedNormalBy: 0 };
     }
 
     let prevWasQuickSkip = false;
-    const gapSec = prevEvt ? Math.max(0, (nowMs - prevEvt.ts) / 1000) : 0;
 
     if (prevEvt && prevEvt.durationSec === null) {
       if (fromReload) {
-        // 重整期間錯過確切切換時間：保留未知耗時，絕不誤判為瞬間過號
         prevEvt.durationSec = null;
       } else {
         prevEvt.durationSec = gapSec <= MAX_VALID_STEP_SEC ? gapSec : null;
@@ -654,10 +849,7 @@
         ) {
           prevEvt.isQuickSkip = true;
           prevWasQuickSkip = true;
-          if (!tl.lateList.includes(prevEvt.num)) {
-            tl.lateList.push(prevEvt.num);
-            tl.lateList.sort((a, b) => a - b);
-          }
+          addLateNumber(tl, prevEvt.num, nowMs);
         }
       }
     }
@@ -676,24 +868,17 @@
         tl.events = [];
       } else {
         isLateReturn = true;
-        const idx = tl.lateList.indexOf(newNum);
-        if (idx !== -1) {
-          tl.lateList.splice(idx, 1);
-        }
+        removeLateNumber(tl, newNum);
       }
     } else if (newNum > tl.highWaterMark) {
       if (gapSec > MAX_VALID_STEP_SEC) {
         tl.sessionPeriod = inferPeriodFromHour(new Date(nowMs));
       }
       advancedNormalBy = newNum - tl.highWaterMark;
-      // 若為重整頁面且離線超過 60 秒，中間號碼可能是離線期間正常看完了，不強制列入過號
       if (!fromReload && advancedNormalBy > 1 && advancedNormalBy <= 15) {
         for (let skipped = tl.highWaterMark + 1; skipped < newNum; skipped++) {
-          if (!tl.lateList.includes(skipped)) {
-            tl.lateList.push(skipped);
-          }
+          addLateNumber(tl, skipped, nowMs);
         }
-        tl.lateList.sort((a, b) => a - b);
       }
       tl.highWaterMark = newNum;
     }
@@ -703,6 +888,7 @@
       ts: nowMs,
       isLateReturn,
       isQuickSkip: false,
+      isOutlier: false,
       durationSec: null
     });
 
@@ -712,10 +898,10 @@
     tl.updatedAt = nowMs;
     saveTimelineStore();
 
-    return { isLateReturn, prevWasQuickSkip, advancedNormalBy };
+    return { isLateReturn, prevWasQuickSkip, isMisclickUndo: false, advancedNormalBy };
   }
 
-  // ---------- Dynamic ETA Prediction Engine (with Period Models & Refined Late Math) ----------
+  // ---------- Dynamic ETA Prediction Engine (3-Tier Day×Period + Outlier Filter) ----------
   function ensureRoomSessionStats(roomId, currentNum, nowMs) {
     if (!sessionStats[roomId]) {
       sessionStats[roomId] = {
@@ -780,12 +966,20 @@
     return sub.length % 2 === 1 ? sub[mid] : (sub[mid - 1] + sub[mid]) / 2;
   }
 
-  function recordTimingObservation(roomId, oldNum, newNum, nowMs, tlInfo) {
+  function recordTimingObservation(roomId, oldNum, newNum, nowMs, tlInfo, options = {}) {
     const sess = ensureRoomSessionStats(roomId, oldNum, nowMs);
 
-    if (oldNum === null || newNum === null || sess.lastChangeTs === null) {
+    if (
+      options.fromThrottled ||
+      (tlInfo && tlInfo.isMisclickUndo) ||
+      oldNum === null ||
+      newNum === null ||
+      sess.lastChangeTs === null
+    ) {
       sess.lastNum = newNum;
-      sess.lastChangeTs = nowMs;
+      if (!(tlInfo && tlInfo.isMisclickUndo)) {
+        sess.lastChangeTs = nowMs;
+      }
       sess.lastWasLateReturn = Boolean(tlInfo && tlInfo.isLateReturn);
       return;
     }
@@ -804,10 +998,42 @@
       return;
     }
 
-    const period = getRoomPeriod(roomId);
-    const hist = historyStats[roomId] || { ...createEmptyBucket(), periods: {} };
+    const slotInfo = getRoomSlotInfo(roomId);
+    const hist = historyStats[roomId] || { ...createEmptyBucket(), periods: {}, slots: {} };
     hist.periods = hist.periods || {};
-    const periodHist = hist.periods[period] || createEmptyBucket();
+    hist.slots = hist.slots || {};
+    const periodHist = hist.periods[slotInfo.period] || createEmptyBucket();
+    const slotHist = hist.slots[slotInfo.slotKey] || createEmptyBucket();
+
+    const refPool = [
+      ...(slotHist.recentBaseSamples || []),
+      ...(periodHist.recentBaseSamples || []),
+      ...(hist.recentBaseSamples || []),
+      ...sess.normalSamples
+    ];
+    const baseRef =
+      sess.ewmaNormalSec ||
+      computeLowerMedian(refPool) ||
+      slotHist.normalSec ||
+      periodHist.normalSec ||
+      hist.normalSec ||
+      null;
+
+    // 邊界防護 #6：醫師暫離／異常長耗時離群值過濾
+    const effectiveSteps = prevWasLate || currIsLate ? 1 : Math.max(1, advancedNormalBy);
+    const perStepSec = deltaSec / effectiveSteps;
+    const hasBaseline = baseRef !== null && (sess.samples.length >= 2 || hist.totalSamples >= 2);
+    if (
+      perStepSec > OUTLIER_ABS_SEC ||
+      (hasBaseline && perStepSec > baseRef * OUTLIER_RATIO)
+    ) {
+      const tl = timelineStore[roomId];
+      if (tl && tl.events.length >= 2) {
+        tl.events[tl.events.length - 2].isOutlier = true;
+        saveTimelineStore();
+      }
+      return;
+    }
 
     // 情況 A：螢幕明確顯示過號回診
     if (prevWasLate || currIsLate) {
@@ -839,20 +1065,13 @@
         lateSignal = 1.0;
       }
 
-      updateHistoryBucket(hist, {
-        secPerNum: singlePatientSec,
-        inferredNormalSec: singlePatientSec,
-        lateSignal,
-        nowMs
-      });
-      updateHistoryBucket(periodHist, {
-        secPerNum: singlePatientSec,
-        inferredNormalSec: singlePatientSec,
-        lateSignal,
-        nowMs
-      });
+      const payload = { secPerNum: singlePatientSec, inferredNormalSec: singlePatientSec, lateSignal, nowMs };
+      updateHistoryBucket(hist, payload);
+      updateHistoryBucket(periodHist, payload);
+      updateHistoryBucket(slotHist, payload);
 
-      hist.periods[period] = periodHist;
+      hist.periods[slotInfo.period] = periodHist;
+      hist.slots[slotInfo.slotKey] = slotHist;
       historyStats[roomId] = hist;
       saveHistoryStats();
       scheduleCloudAutoSync();
@@ -864,24 +1083,14 @@
     if (deltaNum <= 0 || deltaNum > MAX_VALID_JUMP) return;
 
     const secPerNum = deltaSec / deltaNum;
-    const refPool = [
-      ...(periodHist.recentBaseSamples || []),
-      ...(hist.recentBaseSamples || []),
-      ...sess.normalSamples
-    ];
-    const baseRef =
-      sess.ewmaNormalSec ||
-      computeLowerMedian(refPool) ||
-      periodHist.normalSec ||
-      hist.normalSec ||
-      secPerNum;
+    const effectiveBase = baseRef || secPerNum;
 
     let inferredNormalSec = secPerNum;
     let isLikelyLateInsert = false;
     let lateSignal = null;
 
-    if (deltaNum === 1 && baseRef > 0 && (sess.samples.length >= 1 || hist.totalSamples >= 1)) {
-      const ratio = deltaSec / baseRef;
+    if (deltaNum === 1 && effectiveBase > 0 && (sess.samples.length >= 1 || hist.totalSamples >= 1)) {
+      const ratio = deltaSec / effectiveBase;
       sess.lateChecks += 1;
       if (ratio >= LATE_INSERT_RATIO_MIN && ratio <= LATE_INSERT_RATIO_MAX) {
         isLikelyLateInsert = true;
@@ -895,7 +1104,6 @@
           ? rawSlotProb
           : 0.35 * rawSlotProb + 0.65 * sess.sessionLateProb;
 
-      // 每兩號才 1 個過號插槽，單號遇到插過號記為 2.0（夾在 1.0），未遇到記為 0.0
       lateSignal = isLikelyLateInsert ? 1.0 : 0.0;
     }
 
@@ -918,59 +1126,85 @@
         ? inferredNormalSec
         : alphaSess * inferredNormalSec + (1 - alphaSess) * sess.ewmaNormalSec;
 
-    updateHistoryBucket(hist, { secPerNum, inferredNormalSec, lateSignal, nowMs });
-    updateHistoryBucket(periodHist, { secPerNum, inferredNormalSec, lateSignal, nowMs });
+    const payload = { secPerNum, inferredNormalSec, lateSignal, nowMs };
+    updateHistoryBucket(hist, payload);
+    updateHistoryBucket(periodHist, payload);
+    updateHistoryBucket(slotHist, payload);
 
-    hist.periods[period] = periodHist;
+    hist.periods[slotInfo.period] = periodHist;
+    hist.slots[slotInfo.slotKey] = slotHist;
     historyStats[roomId] = hist;
     saveHistoryStats();
     scheduleCloudAutoSync();
   }
 
-  function getPriorForPeriod(hist, period) {
-    if (!hist) return { normalSec: null, lateProb: DEFAULT_LATE_SLOT_PROB, count: 0, periodCount: 0 };
-    const pHist = hist.periods && hist.periods[period];
+  function getPriorForSlot(hist, slotInfo) {
+    if (!hist) {
+      return { normalSec: null, lateProb: DEFAULT_LATE_SLOT_PROB, count: 0, slotCount: 0 };
+    }
+
+    // 3 層平滑退回：星期×診次 (slots) -> 診次 (periods) -> 診間全域 (hist)
+    const sHist = hist.slots && hist.slots[slotInfo.slotKey];
+    const pHist = hist.periods && hist.periods[slotInfo.period];
+    const sCount = sHist ? sHist.totalSamples || 0 : 0;
     const pCount = pHist ? pHist.totalSamples || 0 : 0;
     const gCount = hist.totalSamples || 0;
 
+    // 先取得「診次 vs 全域」的次層基準
+    let periodBaseSec = hist.normalSec || hist.effectiveSecPerNum || null;
+    let periodBaseProb = hist.lateInsertProb ?? DEFAULT_LATE_SLOT_PROB;
     if (pCount >= 5 && pHist.normalSec) {
+      periodBaseSec = pHist.normalSec;
+      periodBaseProb = pHist.lateInsertProb ?? DEFAULT_LATE_SLOT_PROB;
+    } else if (pCount > 0 && pHist.normalSec && periodBaseSec) {
+      const wp = pCount / 5;
+      periodBaseSec = wp * pHist.normalSec + (1 - wp) * periodBaseSec;
+      periodBaseProb = wp * (pHist.lateInsertProb ?? DEFAULT_LATE_SLOT_PROB) + (1 - wp) * periodBaseProb;
+    }
+
+    // 再融合「星期×診次」專屬排班模型
+    if (sCount >= 5 && sHist.normalSec) {
       return {
-        normalSec: pHist.normalSec,
-        lateProb: pHist.lateInsertProb ?? DEFAULT_LATE_SLOT_PROB,
-        count: pCount,
-        periodCount: pCount
+        normalSec: sHist.normalSec,
+        lateProb: sHist.lateInsertProb ?? DEFAULT_LATE_SLOT_PROB,
+        count: sCount,
+        slotCount: sCount
       };
     }
-    if (pCount > 0 && pHist.normalSec && hist.normalSec) {
-      const wp = pCount / 5;
+    if (sCount > 0 && sHist.normalSec && periodBaseSec) {
+      const ws = sCount / 5;
       return {
-        normalSec: wp * pHist.normalSec + (1 - wp) * hist.normalSec,
-        lateProb:
-          wp * (pHist.lateInsertProb ?? DEFAULT_LATE_SLOT_PROB) +
-          (1 - wp) * (hist.lateInsertProb ?? DEFAULT_LATE_SLOT_PROB),
-        count: gCount,
-        periodCount: pCount
+        normalSec: ws * sHist.normalSec + (1 - ws) * periodBaseSec,
+        lateProb: ws * (sHist.lateInsertProb ?? DEFAULT_LATE_SLOT_PROB) + (1 - ws) * periodBaseProb,
+        count: Math.max(sCount, pCount, gCount),
+        slotCount: sCount
       };
     }
     return {
-      normalSec: hist.normalSec || hist.effectiveSecPerNum || null,
-      lateProb: hist.lateInsertProb ?? DEFAULT_LATE_SLOT_PROB,
-      count: gCount,
-      periodCount: pCount
+      normalSec: periodBaseSec,
+      lateProb: periodBaseProb,
+      count: Math.max(pCount, gCount),
+      slotCount: sCount
     };
   }
 
   function getRoomPaceSummary(roomId) {
     const sess = sessionStats[roomId];
     const hist = historyStats[roomId];
-    const period = getRoomPeriod(roomId);
-    const prior = getPriorForPeriod(hist, period);
+    const slotInfo = getRoomSlotInfo(roomId);
+    const prior = getPriorForSlot(hist, slotInfo);
 
     const sessCount = sess ? sess.samples.length : 0;
     const histCount = hist ? hist.totalSamples || 0 : 0;
 
     if (sessCount === 0 && !prior.normalSec) {
-      return { ready: false, sessCount: 0, histCount: 0, period, periodLabel: PERIOD_LABELS[period] };
+      return {
+        ready: false,
+        sessCount: 0,
+        histCount: 0,
+        ...slotInfo,
+        slotHistCount: 0
+      };
     }
 
     const priorWeight = prior.normalSec ? Math.min(Math.max(prior.count - sessCount, 1), 4) : 0;
@@ -997,7 +1231,6 @@
 
     const avgSecPerNum = normalSec * (1 + lateSlotProb * 0.5);
 
-    // 計算「今日節奏相較該時段歷史基準」的快慢百分比
     let paceDeltaPct = null;
     if (sessCount >= 2 && prior.normalSec && prior.count >= 3) {
       paceDeltaPct = Math.round(((sess.ewmaNormalSec - prior.normalSec) / prior.normalSec) * 100);
@@ -1005,9 +1238,8 @@
 
     return {
       ready: true,
-      period,
-      periodLabel: PERIOD_LABELS[period],
-      periodHistCount: prior.periodCount,
+      ...slotInfo,
+      slotHistCount: prior.slotCount,
       source: sessCount > 0 ? (histCount > sessCount ? 'blended' : 'session') : 'history',
       sessCount,
       histCount,
@@ -1036,10 +1268,6 @@
     const pace = getRoomPaceSummary(roomId);
     if (!pace.ready) return pace;
 
-    // 修正版過號公式（每 2 號最多插 1 位過號）：
-    // - 樂觀：0 位過號
-    // - 綜合預估：期望遇到 (R / 2) 個過號插槽 * 動態過號機率 p（即使 R=1 也有 0.5p 預期）
-    // - 保守上限：ceil(R / 2) 位過號（即使您是下一號 R=1，最多仍可能多插 1 位過號）
     const expectedLatePatients = (remainingNums / 2) * pace.lateSlotProb;
     const maxLateSlots = Math.ceil(remainingNums / 2);
 
@@ -1083,7 +1311,7 @@
     return mins < 10 ? `${mins.toFixed(1)}分` : `${Math.round(mins)}分`;
   }
 
-  // ---------- Speech Synthesis ----------
+  // ---------- Speech Synthesis (with Chrome Stuck-TTS Guard) ----------
   function refreshVoices() {
     if (!('speechSynthesis' in window)) return;
     const list = window.speechSynthesis.getVoices();
@@ -1117,11 +1345,22 @@
       return;
     }
 
+    const synth = window.speechSynthesis;
+    const now = Date.now();
+
+    // 邊界防護 #8：解除 Chrome 長時間掛機後 TTS 進入 paused / stuck 狀態
+    if (synth.paused) {
+      try { synth.resume(); } catch (_) {}
+    }
+    if (synth.speaking && lastSpeakStartTs > 0 && now - lastSpeakStartTs > 15000) {
+      try { synth.cancel(); } catch (_) {}
+    }
+
     const repeatCount = Math.max(1, Math.min(3, Number(options.repeat ?? config.repeat) || 1));
     const voice = pickChineseVoice();
 
     if (options.interrupt) {
-      window.speechSynthesis.cancel();
+      synth.cancel();
     }
 
     for (let i = 0; i < repeatCount; i++) {
@@ -1132,13 +1371,20 @@
       utter.volume = clamp(Number(config.volume) || 1.0, 0.1, 1.0);
       utter.pitch = 1.0;
 
+      utter.onstart = () => {
+        lastSpeakStartTs = Date.now();
+      };
+      utter.onend = () => {
+        lastSpeakStartTs = 0;
+      };
       utter.onerror = (e) => {
+        lastSpeakStartTs = 0;
         if (e.error !== 'interrupted' && e.error !== 'canceled') {
           addLog(`語音播報錯誤：${e.error}`, 'warn');
         }
       };
 
-      window.speechSynthesis.speak(utter);
+      synth.speak(utter);
     }
   }
 
@@ -1287,10 +1533,18 @@
     }
 
     applyDomAudioMute();
+    refreshVoiceLockIfActive();
 
     const nowMs = Date.now();
+    // 邊界防護 #5：偵測 Chrome 背景分頁節流或電腦曾休眠
+    const fromThrottled = source === 'poll' && nowMs - lastPollTickTs > THROTTLE_GAP_MS;
+    lastPollTickTs = nowMs;
+
     let anyChanged = false;
     for (const room of discoveredRooms) {
+      const tl = timelineStore[room.id];
+      if (tl) pruneExpiredLateList(tl, nowMs);
+
       const rawText = (room.el.textContent || '').trim();
       const newNum = parseCallNumber(rawText);
 
@@ -1299,11 +1553,18 @@
         room.lastRaw = rawText;
         room.lastNum = newNum;
         anyChanged = true;
+        lastAnyRoomChangeTs = nowMs;
 
-        if (newNum !== null && newNum !== oldNum) {
-          const tlInfo = recordTimelineEvent(room.id, newNum, nowMs);
-          recordTimingObservation(room.id, oldNum, newNum, nowMs, tlInfo);
-          evaluateRoomChange(room, newNum);
+        if (newNum === null && oldNum !== null) {
+          // 邊界防護 #1：號碼變成 -- 表示本診段結束
+          markRoomSessionClosed(room.id, nowMs);
+          addLog(`${room.speechName}已顯示 --，本診段結束`, 'info');
+        } else if (newNum !== null && newNum !== oldNum) {
+          const tlInfo = recordTimelineEvent(room.id, newNum, nowMs, { fromThrottled });
+          recordTimingObservation(room.id, oldNum, newNum, nowMs, tlInfo, { fromThrottled });
+          if (!tlInfo.isMisclickUndo) {
+            evaluateRoomChange(room, newNum);
+          }
         }
       }
     }
@@ -1421,8 +1682,8 @@
         <div class="mpvr-chart-body">
           <div class="mpvr-chart-top-row">
             <div class="mpvr-chart-tabs" id="mpvr-chart-tabs"></div>
-            <label class="mpvr-period-wrap" title="系統依開診時間連續判定診次；若中午過後才開頁可手動切換">
-              <span>診次：</span>
+            <label class="mpvr-period-wrap" title="系統依星期與開診時間連續判定排班診次；若中午過後才開頁可手動切換">
+              <span id="mpvr-day-label"></span>
               <select id="mpvr-period-select" class="mpvr-period-select">
                 <option value="morning">早診</option>
                 <option value="afternoon">午診</option>
@@ -1436,6 +1697,9 @@
             <div class="mpvr-late-chips" id="mpvr-late-chips">
               <span class="mpvr-late-empty">目前無跳過號碼</span>
             </div>
+            <button type="button" class="mpvr-btn-link" id="mpvr-clear-late-btn" style="display:none;margin-left:auto;" title="清空目前過號列表">
+              清空
+            </button>
           </div>
 
           <div class="mpvr-chart-summary" id="mpvr-chart-summary"></div>
@@ -1462,6 +1726,7 @@
     const card = document.getElementById('mpvr-chart-card');
     const followBtn = document.getElementById('mpvr-follow-btn');
     const periodSelect = document.getElementById('mpvr-period-select');
+    const clearLateBtn = document.getElementById('mpvr-clear-late-btn');
 
     const updateFollowBtnUI = () => {
       if (followBtn) {
@@ -1480,7 +1745,6 @@
       updateFollowBtnUI();
     };
 
-    // 滾輪隔離：支援 Ctrl + 滾輪縮放，以及一致方向的時間軸捲動
     wrap.addEventListener(
       'wheel',
       (e) => {
@@ -1513,7 +1777,6 @@
       { passive: false }
     );
 
-    // 滑鼠按住拖曳平移時間軸
     let isDragging = false;
     let dragStartX = 0;
     let dragStartY = 0;
@@ -1555,6 +1818,15 @@
       chartAutoFollow = true;
       updateFollowBtnUI();
       scrollChartToLatest();
+    });
+
+    clearLateBtn.addEventListener('click', () => {
+      const room =
+        discoveredRooms.find((r) => r.id === config.chartRoomId) || discoveredRooms[0];
+      if (!room || !timelineStore[room.id]) return;
+      timelineStore[room.id].lateList = [];
+      saveTimelineStore();
+      renderTimelineChart();
     });
 
     document.getElementById('mpvr-zoom-out-btn').addEventListener('click', () => {
@@ -1654,8 +1926,10 @@
     const svg = document.getElementById('mpvr-chart-svg');
     const wrap = document.getElementById('mpvr-chart-canvas-wrap');
     const lateChips = document.getElementById('mpvr-late-chips');
+    const clearLateBtn = document.getElementById('mpvr-clear-late-btn');
     const summaryEl = document.getElementById('mpvr-chart-summary');
     const periodSelect = document.getElementById('mpvr-period-select');
+    const dayLabelEl = document.getElementById('mpvr-day-label');
     if (!svg || !wrap) return;
 
     const room =
@@ -1673,7 +1947,9 @@
     });
 
     const tl = timelineStore[room.id] || {
+      dayKey: getDayKey(new Date()),
       sessionPeriod: inferPeriodFromHour(new Date()),
+      isClosed: room.lastNum === null,
       highWaterMark: room.lastNum,
       lateList: [],
       events: []
@@ -1681,35 +1957,56 @@
     if (periodSelect && tl.sessionPeriod) {
       periodSelect.value = tl.sessionPeriod;
     }
+    if (dayLabelEl) {
+      dayLabelEl.textContent = `${DAY_LABELS[tl.dayKey] || ''}`;
+    }
 
     const roomCfg = config.rooms[room.id] || {};
     const myNum = parseCallNumber(roomCfg.myNumber);
     const leadCount = getLeadCount();
     const nowMs = Date.now();
+    const isClosed = Boolean(tl.isClosed || room.lastNum === null);
 
+    // 1. 渲染上方過號列表（點擊可手動移除已口頭叫號者，且 90 分鐘自動過期）
     if (lateChips) {
       if (tl.lateList && tl.lateList.length > 0) {
         lateChips.innerHTML = tl.lateList
-          .map((n) => `<span class="mpvr-late-chip">#${n}</span>`)
+          .map(
+            (item) =>
+              `<button type="button" class="mpvr-late-chip" data-late-num="${item.num}" title="加入時間 ${formatTimeHM(item.addedAt)}｜點擊移除">#${item.num} ×</button>`
+          )
           .join('');
+        lateChips.querySelectorAll('[data-late-num]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const num = parseInt(btn.getAttribute('data-late-num'), 10);
+            if (removeLateNumber(tl, num)) {
+              saveTimelineStore();
+              renderTimelineChart();
+            }
+          });
+        });
+        if (clearLateBtn) clearLateBtn.style.display = 'inline-block';
       } else {
         lateChips.innerHTML = `<span class="mpvr-late-empty">目前無跳過號碼</span>`;
+        if (clearLateBtn) clearLateBtn.style.display = 'none';
       }
     }
 
     const pace = getRoomPaceSummary(room.id);
     const baseNum = tl.highWaterMark !== null ? tl.highWaterMark : room.lastNum;
-    const rem = myNum !== null && baseNum !== null && myNum > baseNum ? myNum - baseNum : 0;
+    const rem = !isClosed && myNum !== null && baseNum !== null && myNum > baseNum ? myNum - baseNum : 0;
     const pred = rem > 0 ? predictWaitTime(room.id, rem) : null;
 
     if (summaryEl) {
-      const deltaBadge = pace.ready ? formatPaceDeltaBadge(pace.paceDeltaPct) : '';
+      const deltaBadge = !isClosed && pace.ready ? formatPaceDeltaBadge(pace.paceDeltaPct) : '';
       const avgText = pace.ready
-        ? `平均 <strong>${pace.avgMinPerNum.toFixed(1)} 分/號</strong>（${pace.periodLabel} ${pace.periodHistCount} 筆｜總歷史 ${pace.histCount} 筆） ${deltaBadge}`
-        : `平均看診時間：<strong>累計跳號中</strong>（${pace.periodLabel}）`;
+        ? `平均 <strong>${pace.avgMinPerNum.toFixed(1)} 分/號</strong>（${pace.slotLabel} ${pace.slotHistCount} 筆｜總歷史 ${pace.histCount} 筆） ${deltaBadge}`
+        : `平均看診時間：<strong>累計跳號中</strong>（${pace.slotLabel}）`;
 
       let targetText = '';
-      if (myNum !== null && baseNum !== null) {
+      if (isClosed) {
+        targetText = `<div style="color:#64748b;font-weight:600;">🌙 目前顯示 --，本診段已結束／尚未開診</div>`;
+      } else if (myNum !== null && baseNum !== null) {
         if (rem > 0 && pred && pred.ready) {
           targetText = `<div>目標 <strong>#${myNum}</strong>（差 ${rem} 號，最多插 ${pred.maxLateSlots} 過號）｜預估 <strong>${pred.etaTimeStr}</strong>（約 ${pred.expectedMin} 分，區間 ${pred.minMin}~${pred.maxMin} 分）</div>`;
         } else if (rem > 0) {
@@ -1729,7 +2026,7 @@
       svg.setAttribute('viewBox', '0 0 300 120');
       svg.setAttribute('width', '100%');
       svg.setAttribute('height', '120');
-      svg.innerHTML = `<text x="150" y="65" text-anchor="middle" fill="#6b7280" font-size="13">尚未偵測到有效看診號碼</text>`;
+      svg.innerHTML = `<text x="150" y="65" text-anchor="middle" fill="#6b7280" font-size="13">${isClosed ? '目前為休診／待診狀態（--）' : '尚未偵測到有效看診號碼'}</text>`;
       return;
     }
 
@@ -1738,12 +2035,14 @@
 
     const wrapW = Math.max(220, wrap.clientWidth);
     const wrapH = Math.max(180, wrap.clientHeight);
-    const hasActiveTarget = Boolean(myNum !== null && baseNum !== null && myNum > baseNum);
+    const hasActiveTarget = Boolean(!isClosed && myNum !== null && baseNum !== null && myNum > baseNum);
+    // 若已休診，時間軸終點停在最後結算時刻，不再繼續往右拉長
+    const effectiveNowMs = isClosed ? tl.updatedAt || events[events.length - 1].ts : nowMs;
 
     if (config.chartOrientation === 'horizontal') {
-      renderHorizontalSvg(svg, wrapW, wrapH, events, nowMs, myNum, leadCount, pred, hasActiveTarget);
+      renderHorizontalSvg(svg, wrapW, wrapH, events, effectiveNowMs, myNum, leadCount, pred, hasActiveTarget, isClosed);
     } else {
-      renderVerticalSvg(svg, wrapW, wrapH, events, nowMs, myNum, leadCount, pred, hasActiveTarget);
+      renderVerticalSvg(svg, wrapW, wrapH, events, effectiveNowMs, myNum, leadCount, pred, hasActiveTarget, isClosed);
     }
 
     bindSvgTooltips(svg);
@@ -1766,7 +2065,6 @@
     const domainStart = firstTs - histPadStartMs;
     const histSpanMs = Math.max(60 * 1000, nowMs - domainStart);
 
-    // 未來預測區最多佔可視範圍的 38%，確保最新實際進度與整個綠色預測區間同時可見
     const maxFutureBudget = hasFuture ? Math.min(Math.floor(usableVisible * 0.38), 220) : 0;
     const minFuturePx = hasFuture ? Math.min(110, maxFutureBudget) : 0;
 
@@ -1813,26 +2111,31 @@
     };
   }
 
-  function buildEventTooltip(ev, isLast, nextEv, nowMs) {
+  function buildEventTooltip(ev, isLast, nextEv, nowMs, isClosed) {
     const typeLabel = ev.isLateReturn
       ? '過號回診'
       : ev.isQuickSkip
         ? '瞬間跳過（列為過號）'
-        : isLast
+        : isLast && !isClosed
           ? '目前看診中'
           : '一般看診';
     const durSec = nextEv
       ? ev.durationSec ?? (nextEv.ts - ev.ts) / 1000
-      : (nowMs - ev.ts) / 1000;
-    const durLabel = isLast
-      ? `已進行：${formatDurationShort(durSec)}`
-      : `看診耗時：${formatDurationShort(durSec)}`;
+      : ev.durationSec ?? (isClosed ? null : (nowMs - ev.ts) / 1000);
+    let durLabel = '';
+    if (durSec === null) {
+      durLabel = '看診耗時：未知（重整或休診）';
+    } else if (isLast && !isClosed) {
+      durLabel = `已進行：${formatDurationShort(durSec)}`;
+    } else {
+      durLabel = `看診耗時：${formatDurationShort(durSec)}${ev.isOutlier ? '（異常較長，未計入均速）' : ''}`;
+    }
     return escapeHtmlAttr(
       `<strong>#${ev.num}</strong>（${typeLabel}）<br/>叫號時間：${formatTimeHMS(ev.ts)}<br/>${durLabel}`
     );
   }
 
-  function renderHorizontalSvg(svg, w, h, events, nowMs, myNum, leadCount, pred, hasActiveTarget) {
+  function renderHorizontalSvg(svg, w, h, events, nowMs, myNum, leadCount, pred, hasActiveTarget, isClosed) {
     const padL = 32;
     const padR = 44;
     const padT = 80;
@@ -1928,7 +2231,7 @@
       const x2 = nextEv ? xOf(nextEv.ts) : nowX;
       const durSec = nextEv
         ? ev.durationSec ?? (nextEv.ts - ev.ts) / 1000
-        : (nowMs - ev.ts) / 1000;
+        : ev.durationSec ?? (isClosed ? null : (nowMs - ev.ts) / 1000);
 
       const lineColor = ev.isQuickSkip
         ? 'rgba(148, 163, 184, 0.4)'
@@ -1939,7 +2242,7 @@
         `<line x1="${x1}" y1="${axisY}" x2="${x2}" y2="${axisY}" stroke="${lineColor}" stroke-width="5" stroke-linecap="round" />`
       );
 
-      if (x2 - x1 >= 36 && durSec >= 1) {
+      if (x2 - x1 >= 36 && durSec !== null && durSec >= 1) {
         const midX = (x1 + x2) / 2;
         parts.push(
           `<text x="${midX}" y="${axisY + 18}" text-anchor="middle" fill="#64748b" font-size="10">${formatDurationShort(durSec)}</text>`
@@ -1954,7 +2257,7 @@
       const x = xOf(ev.ts);
       const isLast = idx === events.length - 1;
       const nextEv = events[idx + 1];
-      const color = isLast
+      const color = isLast && !isClosed
         ? '#ef4444'
         : ev.isQuickSkip
           ? '#94a3b8'
@@ -1984,7 +2287,7 @@
       tierLastRightX[chosenTier] = x + halfW;
 
       const labelY = axisY - tierOffsets[chosenTier];
-      const tipHtml = buildEventTooltip(ev, isLast, nextEv, nowMs);
+      const tipHtml = buildEventTooltip(ev, isLast, nextEv, nowMs, isClosed);
 
       const group = [];
       if (chosenTier > 0) {
@@ -1992,7 +2295,7 @@
           `<line x1="${x}" y1="${axisY - 6}" x2="${x}" y2="${labelY + 3}" stroke="rgba(148, 163, 184, 0.55)" stroke-width="1" stroke-dasharray="2,2" />`
         );
       }
-      if (isLast) {
+      if (isLast && !isClosed) {
         group.push(`<circle cx="${x}" cy="${axisY}" r="11" fill="rgba(239, 68, 68, 0.18)" />`);
       }
       if (ev.isLateReturn) {
@@ -2001,7 +2304,7 @@
         );
       } else {
         group.push(
-          `<circle cx="${x}" cy="${axisY}" r="${isLast ? 6.5 : 5.5}" fill="${color}" stroke="#ffffff" stroke-width="1.5" />`
+          `<circle cx="${x}" cy="${axisY}" r="${isLast && !isClosed ? 6.5 : 5.5}" fill="${color}" stroke="#ffffff" stroke-width="1.5" />`
         );
       }
       group.push(
@@ -2012,10 +2315,10 @@
     });
 
     parts.push(
-      `<line x1="${nowX}" y1="22" x2="${nowX}" y2="${chartH - padB}" stroke="rgba(239, 68, 68, 0.45)" stroke-dasharray="3,3" />`
+      `<line x1="${nowX}" y1="22" x2="${nowX}" y2="${chartH - padB}" stroke="${isClosed ? 'rgba(100, 116, 139, 0.45)' : 'rgba(239, 68, 68, 0.45)'}" stroke-dasharray="3,3" />`
     );
     parts.push(
-      `<text x="${nowX}" y="16" text-anchor="middle" fill="#dc2626" font-size="10">現在 ${formatTimeHM(nowMs)}</text>`
+      `<text x="${nowX}" y="16" text-anchor="middle" fill="${isClosed ? '#64748b' : '#dc2626'}" font-size="10">${isClosed ? '休診' : '現在'} ${formatTimeHM(nowMs)}</text>`
     );
 
     svg.setAttribute('width', String(chartW));
@@ -2024,7 +2327,7 @@
     svg.innerHTML = parts.join('');
   }
 
-  function renderVerticalSvg(svg, w, h, events, nowMs, myNum, leadCount, pred, hasActiveTarget) {
+  function renderVerticalSvg(svg, w, h, events, nowMs, myNum, leadCount, pred, hasActiveTarget, isClosed) {
     const padT = 26;
     const padB = 34;
     const axisX = 66;
@@ -2137,8 +2440,8 @@
       const nextEv = events[idx + 1];
       const durSec = nextEv
         ? ev.durationSec ?? (nextEv.ts - ev.ts) / 1000
-        : (nowMs - ev.ts) / 1000;
-      const color = isLast
+        : ev.durationSec ?? (isClosed ? null : (nowMs - ev.ts) / 1000);
+      const color = isLast && !isClosed
         ? '#ef4444'
         : ev.isQuickSkip
           ? '#94a3b8'
@@ -2152,7 +2455,7 @@
       }
       lastLabelY = labelY;
 
-      const tipHtml = buildEventTooltip(ev, isLast, nextEv, nowMs);
+      const tipHtml = buildEventTooltip(ev, isLast, nextEv, nowMs, isClosed);
       const group = [];
 
       if (Math.abs(labelY - y) > 2) {
@@ -2161,7 +2464,7 @@
         );
       }
 
-      if (isLast) {
+      if (isLast && !isClosed) {
         group.push(`<circle cx="${axisX}" cy="${y}" r="11" fill="rgba(239, 68, 68, 0.18)" />`);
       }
 
@@ -2171,7 +2474,7 @@
         );
       } else {
         group.push(
-          `<circle cx="${axisX}" cy="${y}" r="${isLast ? 6.5 : 5.5}" fill="${color}" stroke="#ffffff" stroke-width="1.5" />`
+          `<circle cx="${axisX}" cy="${y}" r="${isLast && !isClosed ? 6.5 : 5.5}" fill="${color}" stroke="#ffffff" stroke-width="1.5" />`
         );
       }
 
@@ -2180,7 +2483,7 @@
         : ev.isQuickSkip
           ? `#${ev.num}跳`
           : `#${ev.num}`;
-      const durText = durSec >= 1 ? ` · ${formatDurationShort(durSec)}` : '';
+      const durText = durSec !== null && durSec >= 1 ? ` · ${formatDurationShort(durSec)}` : '';
       group.push(
         `<text x="${axisX + 18}" y="${labelY + 4}" fill="${color}" font-size="11.5" font-weight="700">${tag} ${formatTimeHM(ev.ts)}${durText}</text>`
       );
@@ -2189,10 +2492,10 @@
     });
 
     parts.push(
-      `<line x1="${axisX - 10}" y1="${nowY}" x2="${chartW - 10}" y2="${nowY}" stroke="rgba(239, 68, 68, 0.45)" stroke-dasharray="3,3" />`
+      `<line x1="${axisX - 10}" y1="${nowY}" x2="${chartW - 10}" y2="${nowY}" stroke="${isClosed ? 'rgba(100, 116, 139, 0.45)' : 'rgba(239, 68, 68, 0.45)'}" stroke-dasharray="3,3" />`
     );
     parts.push(
-      `<text x="${chartW - 12}" y="${nowY - 4}" text-anchor="end" fill="#dc2626" font-size="10">現在 ${formatTimeHM(nowMs)}</text>`
+      `<text x="${chartW - 12}" y="${nowY - 4}" text-anchor="end" fill="${isClosed ? '#64748b' : '#dc2626'}" font-size="10">${isClosed ? '休診' : '現在'} ${formatTimeHM(nowMs)}</text>`
     );
 
     const finalH = Math.max(chartH, lastLabelY + 26, maxPredictedLabelY + 24);
@@ -2441,6 +2744,10 @@
         border-radius: 999px;
         padding: 1px 7px;
         font-size: 11.5px;
+        cursor: pointer;
+      }
+      .mpvr-late-chip:hover {
+        background: #fde68a;
       }
       .mpvr-late-empty {
         color: #78716c;
@@ -2782,6 +3089,11 @@
         align-items: center;
         font-size: 11px;
         color: #6b7280;
+        gap: 6px;
+      }
+      .mpvr-stall-warn {
+        color: #b45309;
+        font-weight: 600;
       }
     `;
 
@@ -2804,7 +3116,7 @@
         <div class="mpvr-header" id="mpvr-header">
           <div class="mpvr-title-wrap">
             <span class="mpvr-dot" id="mpvr-dot"></span>
-            <span>🔊 看診語音報號助手 v1.5</span>
+            <span>🔊 看診語音報號助手 v1.6</span>
           </div>
           <button type="button" class="mpvr-toggle-collapse" id="mpvr-collapse-btn">
             ${config.collapsed ? '展開' : '收合'}
@@ -2943,7 +3255,6 @@
     const repeatSelect = document.getElementById('mpvr-repeat-select');
     const mutePageAudioEl = document.getElementById('mpvr-mute-page-audio');
 
-    // Cloud & backup controls
     const cloudToggle = document.getElementById('mpvr-cloud-toggle');
     const cloudBody = document.getElementById('mpvr-cloud-body');
     const cloudCaret = document.getElementById('mpvr-cloud-caret');
@@ -3008,6 +3319,7 @@
       updateMonitoringUI();
 
       if (monitoringActive) {
+        claimVoiceLock();
         const nowMs = Date.now();
         discoveredRooms.forEach((r) => {
           r.lastRaw = (r.el.textContent || '').trim();
@@ -3028,6 +3340,7 @@
         speakText(startMsg, { interrupt: true, repeat: 1 });
         addLog(startMsg, 'info');
       } else {
+        releaseVoiceLock();
         if ('speechSynthesis' in window) window.speechSynthesis.cancel();
         addLog('已暫停語音報號（背景學習仍持續進行）', 'info');
       }
@@ -3187,23 +3500,24 @@
       const etaBox = item.querySelector('[data-role="eta"]');
       const roomCfg = config.rooms[room.id] || {};
       const myNum = parseCallNumber(roomCfg.myNumber);
+      const isClosed = room.lastNum === null;
 
       if (numBadge) {
-        numBadge.textContent = `目前：${room.lastRaw || '--'}`;
-        numBadge.classList.toggle('inactive', room.lastNum === null);
+        numBadge.textContent = isClosed ? '休診（--）' : `目前：${room.lastRaw}`;
+        numBadge.classList.toggle('inactive', isClosed);
       }
 
       const pace = getRoomPaceSummary(room.id);
       if (paceLine) {
         if (pace.ready) {
-          paceLine.innerHTML = `均速約 ${pace.avgMinPerNum.toFixed(1)} 分/號（${pace.periodLabel} ${pace.periodHistCount} / 總 ${pace.histCount} 筆）${formatPaceDeltaBadge(pace.paceDeltaPct)}`;
+          paceLine.innerHTML = `均速約 ${pace.avgMinPerNum.toFixed(1)} 分/號（${pace.slotLabel} ${pace.slotHistCount} / 總 ${pace.histCount} 筆）${!isClosed ? formatPaceDeltaBadge(pace.paceDeltaPct) : ''}`;
         } else {
-          paceLine.textContent = `均速：${pace.periodLabel}背景學習中（等待有效跳號）`;
+          paceLine.textContent = `均速：${pace.slotLabel}背景學習中（等待有效跳號）`;
         }
       }
 
       if (proxTag) {
-        if (myNum !== null && room.lastNum !== null) {
+        if (!isClosed && myNum !== null && room.lastNum !== null) {
           const diff = myNum - room.lastNum;
           if (diff === 0) {
             proxTag.textContent = '已到號！請報到';
@@ -3230,7 +3544,7 @@
       if (etaBox) {
         const tl = timelineStore[room.id];
         const baseNum = tl && tl.highWaterMark !== null ? tl.highWaterMark : room.lastNum;
-        if (myNum !== null && baseNum !== null && myNum > baseNum) {
+        if (!isClosed && myNum !== null && baseNum !== null && myNum > baseNum) {
           const diff = myNum - baseNum;
           const pred = predictWaitTime(room.id, diff);
           etaBox.style.display = 'flex';
@@ -3287,8 +3601,16 @@
   function updateLastCheckTime() {
     const el = document.getElementById('mpvr-last-check');
     if (!el) return;
-    const now = new Date();
-    el.textContent = `檢查：${now.toTimeString().slice(0, 8)}`;
+    const now = Date.now();
+    const anyRoomActive = discoveredRooms.some((r) => r.lastNum !== null);
+    const idleMs = now - lastAnyRoomChangeTs;
+
+    if (anyRoomActive && idleMs >= STALL_WARN_MS) {
+      const idleMin = Math.floor(idleMs / 60000);
+      el.innerHTML = `<span class="mpvr-stall-warn" title="超過 15 分鐘無任何診間跳號，請確認網路或重新整理網頁">⚠️ 已 ${idleMin} 分未變動</span>`;
+    } else {
+      el.textContent = `檢查：${new Date(now).toTimeString().slice(0, 8)}`;
+    }
   }
 
   function addLog(text, level = 'info') {
@@ -3335,7 +3657,6 @@
     startPolling();
     checkAllRooms('init');
 
-    // 若已設定 GitHub Gist 自動同步，開頁時背景拉取合併雲端歷史模型
     if (cloudConfig.autoSync && cloudConfig.token && cloudConfig.gistId) {
       syncWithGist({ createIfMissing: false, silent: true });
     }
