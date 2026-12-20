@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Mainpi 看診進度語音報號助手
 // @namespace    https://github.com/dxgrey/No_Reminder
-// @version      1.5.0
+// @version      1.5.1
 // @description  在 mainpi.com 看診進度頁選擇監控診間、中文自然語音報號、靜音原網頁叮咚聲；提供防重疊可縮放拖曳的動態看診時間軸、分時段歷史學習模型與 GitHub Gist 雲端自動同步
 // @author       dxgrey
 // @match        https://www.mainpi.com/query*
@@ -603,13 +603,15 @@
         existing.updatedAt = nowMs;
         saveTimelineStore();
       } else if (lastEvt.num !== currentNum) {
-        recordTimelineEvent(roomId, currentNum, nowMs);
+        // 頁面剛載入／重整時發現號碼已變動：因未親眼目睹切換瞬間，不可誤判為瞬間過號
+        recordTimelineEvent(roomId, currentNum, nowMs, { fromReload: true });
       }
     }
     return existing;
   }
 
-  function recordTimelineEvent(roomId, newNum, nowMs) {
+  function recordTimelineEvent(roomId, newNum, nowMs, options = {}) {
+    const fromReload = Boolean(options && options.fromReload);
     if (newNum === null) {
       return { isLateReturn: false, prevWasQuickSkip: false, advancedNormalBy: 0 };
     }
@@ -638,19 +640,24 @@
     const gapSec = prevEvt ? Math.max(0, (nowMs - prevEvt.ts) / 1000) : 0;
 
     if (prevEvt && prevEvt.durationSec === null) {
-      prevEvt.durationSec = gapSec <= MAX_VALID_STEP_SEC ? gapSec : null;
+      if (fromReload) {
+        // 重整期間錯過確切切換時間：保留未知耗時，絕不誤判為瞬間過號
+        prevEvt.durationSec = null;
+      } else {
+        prevEvt.durationSec = gapSec <= MAX_VALID_STEP_SEC ? gapSec : null;
 
-      if (
-        !prevEvt.isLateReturn &&
-        gapSec > 0 &&
-        gapSec <= QUICK_SKIP_SEC &&
-        newNum > prevEvt.num
-      ) {
-        prevEvt.isQuickSkip = true;
-        prevWasQuickSkip = true;
-        if (!tl.lateList.includes(prevEvt.num)) {
-          tl.lateList.push(prevEvt.num);
-          tl.lateList.sort((a, b) => a - b);
+        if (
+          !prevEvt.isLateReturn &&
+          gapSec > 0 &&
+          gapSec <= QUICK_SKIP_SEC &&
+          newNum > prevEvt.num
+        ) {
+          prevEvt.isQuickSkip = true;
+          prevWasQuickSkip = true;
+          if (!tl.lateList.includes(prevEvt.num)) {
+            tl.lateList.push(prevEvt.num);
+            tl.lateList.sort((a, b) => a - b);
+          }
         }
       }
     }
@@ -663,7 +670,6 @@
       tl.sessionPeriod = inferPeriodFromHour(new Date(nowMs));
     } else if (newNum < tl.highWaterMark) {
       if (tl.highWaterMark - newNum > 80 || gapSec > MAX_VALID_STEP_SEC) {
-        // 跨診次號碼重設：開啟新診次時段
         tl.sessionPeriod = inferPeriodFromHour(new Date(nowMs));
         tl.highWaterMark = newNum;
         tl.lateList = [];
@@ -676,12 +682,12 @@
         }
       }
     } else if (newNum > tl.highWaterMark) {
-      // 若長時間休診超過 45 分鐘後才繼續，才重新判定時段；否則早診看到 13:30 仍維持早診
       if (gapSec > MAX_VALID_STEP_SEC) {
         tl.sessionPeriod = inferPeriodFromHour(new Date(nowMs));
       }
       advancedNormalBy = newNum - tl.highWaterMark;
-      if (advancedNormalBy > 1 && advancedNormalBy <= 15) {
+      // 若為重整頁面且離線超過 60 秒，中間號碼可能是離線期間正常看完了，不強制列入過號
+      if (!fromReload && advancedNormalBy > 1 && advancedNormalBy <= 15) {
         for (let skipped = tl.highWaterMark + 1; skipped < newNum; skipped++) {
           if (!tl.lateList.includes(skipped)) {
             tl.lateList.push(skipped);
