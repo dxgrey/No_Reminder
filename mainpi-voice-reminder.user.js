@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Mainpi 看診進度語音報號助手
 // @namespace    https://github.com/dxgrey/No_Reminder
-// @version      1.2.0
-// @description  在 mainpi.com 看診進度頁選擇監控診間、設定每號提醒或靠近再報與自己的號碼（預設 6 號前提醒報到），中文自然語音報號，並於左側顯示動態看診時間軸與預測圖表
+// @version      1.3.0
+// @description  在 mainpi.com 看診進度頁選擇監控診間、中文自然語音報號、靜音原網頁非勾選叮咚聲，並於左側提供防重疊動態看診時間軸、過號追蹤與歷史學習預測模型
 // @author       dxgrey
 // @match        https://www.mainpi.com/query*
 // @downloadURL  https://raw.githubusercontent.com/dxgrey/No_Reminder/main/mainpi-voice-reminder.user.js
@@ -16,17 +16,20 @@
 (function () {
   'use strict';
 
-  const PAGE_KEY = `${location.pathname}${location.search}`;
-  const STORAGE_KEY = `mpvr_cfg_${PAGE_KEY}`;
-  const STATS_STORAGE_KEY = `mpvr_stats_${PAGE_KEY}`;
-  const TIMELINE_STORAGE_KEY = `mpvr_timeline_${PAGE_KEY}`;
+  // 使用跨網址（/query 與 /query?i=851 共用）且以診間唯一 ID（如 caller_851-0）分開保存的 key
+  const LEGACY_PAGE_KEY = `${location.pathname}${location.search}`;
+  const CONFIG_KEY = 'mpvr_cfg_global_v2';
+  const STATS_KEY = 'mpvr_stats_global_v2';
+  const TIMELINE_KEY = 'mpvr_timeline_global_v2';
+
   const POLL_INTERVAL_MS = 2000;
   const MAX_LOGS = 8;
-  const TIMELINE_TTL_MS = 4 * 60 * 60 * 1000; // 同診所 4 小時內的時間軸紀錄於重整後保留
+  const TIMELINE_TTL_MS = 8 * 60 * 60 * 1000; // 同日 8 小時內保留時間軸
 
-  // 時間預測合理樣本過濾
-  const MIN_VALID_STEP_SEC = 3;
-  const MAX_VALID_STEP_SEC = 2700;
+  // 時間預測與過號判斷參數
+  const QUICK_SKIP_SEC = 15; // 停留 <= 15 秒即換下一號（如 42 秒換 43）視為瞬間過號
+  const MIN_VALID_CONSULT_SEC = 15; // 計入正常看診耗時的最低秒數（排除瞬間無人跳號）
+  const MAX_VALID_STEP_SEC = 2700; // 超過 45 分鐘視為休診間隔
   const MAX_VALID_JUMP = 10;
   const LATE_INSERT_RATIO_MIN = 1.65;
   const LATE_INSERT_RATIO_MAX = 3.5;
@@ -38,19 +41,18 @@
     rate: 1.0,
     volume: 1.0,
     repeat: 1,
+    mutePageAudio: true, // 預設靜音原網頁內建叮咚聲，避免未勾選診間發出聲音
     collapsed: false,
     chartCollapsed: false,
-    chartOrientation: 'horizontal', // 'horizontal' (時間橫軸) | 'vertical' (時間縱軸)
+    chartOrientation: 'horizontal', // 'horizontal' | 'vertical'
     chartRoomId: '',
     rooms: {} // { [roomId]: { selected: boolean, myNumber: string } }
   };
 
   // Runtime state
-  let config = loadJson(STORAGE_KEY, DEFAULT_CONFIG);
-  config.rooms = { ...(config.rooms || {}) };
-
-  let historyStats = loadJson(STATS_STORAGE_KEY, {});
-  let timelineStore = loadTimelineStore();
+  let config = loadAndMigrateConfig();
+  let historyStats = loadAndMigrateHistoryStats();
+  let timelineStore = loadAndMigrateTimelineStore();
   let sessionStats = {};
 
   let monitoringActive = false;
@@ -60,12 +62,17 @@
   let logs = [];
   let cachedVoices = [];
 
-  // ---------- Storage Helpers ----------
+  // ---------- Storage Helpers & Migration ----------
   function structuredCloneSafe(obj) {
     return JSON.parse(JSON.stringify(obj));
   }
 
-  function loadJson(key, fallback) {
+  function getTodayDateStr() {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  function loadJsonRaw(key) {
     try {
       let raw = null;
       if (typeof GM_getValue === 'function') {
@@ -73,15 +80,11 @@
       } else {
         raw = localStorage.getItem(key);
       }
-      if (!raw) return structuredCloneSafe(fallback);
-      const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
-      if (fallback && typeof fallback === 'object' && !Array.isArray(fallback)) {
-        return { ...structuredCloneSafe(fallback), ...parsed };
-      }
-      return parsed;
+      if (!raw) return null;
+      return typeof raw === 'string' ? JSON.parse(raw) : raw;
     } catch (err) {
-      console.warn(`[MPVR] 讀取 ${key} 失敗，使用預設值:`, err);
-      return structuredCloneSafe(fallback);
+      console.warn(`[MPVR] 讀取 ${key} 失敗:`, err);
+      return null;
     }
   }
 
@@ -98,13 +101,60 @@
     }
   }
 
-  function loadTimelineStore() {
-    const raw = loadJson(TIMELINE_STORAGE_KEY, {});
+  function loadAndMigrateConfig() {
+    const v2 = loadJsonRaw(CONFIG_KEY);
+    if (v2 && typeof v2 === 'object') {
+      return {
+        ...structuredCloneSafe(DEFAULT_CONFIG),
+        ...v2,
+        rooms: { ...(v2.rooms || {}) }
+      };
+    }
+    // 嘗試從舊版 key 搬移設定
+    const legacy = loadJsonRaw(`mpvr_cfg_${LEGACY_PAGE_KEY}`) || loadJsonRaw('mpvr_cfg_/query?i=851') || loadJsonRaw('mpvr_cfg_/query');
+    const merged = {
+      ...structuredCloneSafe(DEFAULT_CONFIG),
+      ...(legacy || {}),
+      rooms: { ...((legacy && legacy.rooms) || {}) }
+    };
+    saveJson(CONFIG_KEY, merged);
+    return merged;
+  }
+
+  function loadAndMigrateHistoryStats() {
+    const v2 = loadJsonRaw(STATS_KEY);
+    if (v2 && typeof v2 === 'object') return v2;
+
+    const legacy =
+      loadJsonRaw(`mpvr_stats_${LEGACY_PAGE_KEY}`) ||
+      loadJsonRaw('mpvr_stats_/query?i=851') ||
+      loadJsonRaw('mpvr_stats_/query') ||
+      {};
+    if (Object.keys(legacy).length > 0) {
+      saveJson(STATS_KEY, legacy);
+    }
+    return legacy;
+  }
+
+  function loadAndMigrateTimelineStore() {
+    const raw =
+      loadJsonRaw(TIMELINE_KEY) ||
+      loadJsonRaw(`mpvr_timeline_${LEGACY_PAGE_KEY}`) ||
+      loadJsonRaw('mpvr_timeline_/query?i=851') ||
+      loadJsonRaw('mpvr_timeline_/query') ||
+      {};
+
     const now = Date.now();
+    const today = getTodayDateStr();
     const cleaned = {};
+
     for (const [roomId, data] of Object.entries(raw || {})) {
-      if (data && data.updatedAt && now - data.updatedAt < TIMELINE_TTL_MS) {
+      if (!data) continue;
+      const sameDay = !data.dateStr || data.dateStr === today;
+      const withinTtl = data.updatedAt && now - data.updatedAt < TIMELINE_TTL_MS;
+      if (sameDay && withinTtl) {
         cleaned[roomId] = {
+          dateStr: today,
           highWaterMark: data.highWaterMark ?? null,
           lateList: Array.isArray(data.lateList) ? data.lateList : [],
           events: Array.isArray(data.events) ? data.events : [],
@@ -112,20 +162,52 @@
         };
       }
     }
+    saveJson(TIMELINE_KEY, cleaned);
     return cleaned;
   }
 
   function saveConfig() {
-    saveJson(STORAGE_KEY, config);
+    saveJson(CONFIG_KEY, config);
   }
 
   function saveHistoryStats() {
-    saveJson(STATS_STORAGE_KEY, historyStats);
+    saveJson(STATS_KEY, historyStats);
   }
 
   function saveTimelineStore() {
-    saveJson(TIMELINE_STORAGE_KEY, timelineStore);
+    saveJson(TIMELINE_KEY, timelineStore);
   }
+
+  // ---------- Suppress Mainpi Page Built-in Ding-Dong Audio ----------
+  function setupPageAudioMuter() {
+    const applyMuteToDomAudio = () => {
+      document.querySelectorAll('audio, video').forEach((el) => {
+        el.muted = Boolean(config.mutePageAudio);
+      });
+    };
+
+    try {
+      const origPlay = HTMLMediaElement.prototype.play;
+      if (origPlay && !origPlay.__mpvrWrapped) {
+        const wrapped = function (...args) {
+          if (config.mutePageAudio) {
+            this.muted = true;
+            return Promise.resolve();
+          }
+          return origPlay.apply(this, args);
+        };
+        wrapped.__mpvrWrapped = true;
+        HTMLMediaElement.prototype.play = wrapped;
+      }
+    } catch (err) {
+      console.warn('[MPVR] 無法攔截原網頁音訊播放:', err);
+    }
+
+    applyMuteToDomAudio();
+    return applyMuteToDomAudio;
+  }
+
+  let applyDomAudioMute = () => {};
 
   // ---------- Chinese Number Formatting for Speech ----------
   function numberToChinese(num) {
@@ -159,13 +241,15 @@
 
   // ---------- Timeline & Late-Patient Tracking ----------
   function ensureRoomTimeline(roomId, currentNum, nowMs) {
-    if (!timelineStore[roomId]) {
+    const today = getTodayDateStr();
+    if (!timelineStore[roomId] || timelineStore[roomId].dateStr !== today) {
       timelineStore[roomId] = {
+        dateStr: today,
         highWaterMark: currentNum,
         lateList: [],
         events:
           currentNum !== null
-            ? [{ num: currentNum, ts: nowMs, isLateReturn: false, durationSec: null }]
+            ? [{ num: currentNum, ts: nowMs, isLateReturn: false, isQuickSkip: false, durationSec: null }]
             : [],
         updatedAt: nowMs
       };
@@ -174,11 +258,10 @@
     }
 
     const tl = timelineStore[roomId];
-    // 若重整頁面時目前號碼與最後事件不同，補一筆目前狀態
     if (currentNum !== null) {
       const lastEvt = tl.events[tl.events.length - 1];
       if (!lastEvt) {
-        tl.events.push({ num: currentNum, ts: nowMs, isLateReturn: false, durationSec: null });
+        tl.events.push({ num: currentNum, ts: nowMs, isLateReturn: false, isQuickSkip: false, durationSec: null });
         tl.highWaterMark = currentNum;
         tl.updatedAt = nowMs;
         saveTimelineStore();
@@ -190,29 +273,49 @@
   }
 
   function recordTimelineEvent(roomId, newNum, nowMs) {
-    if (newNum === null) return { isLateReturn: false, advancedNormalBy: 0 };
+    if (newNum === null) {
+      return { isLateReturn: false, prevWasQuickSkip: false, advancedNormalBy: 0 };
+    }
 
-    if (!timelineStore[roomId]) {
+    const today = getTodayDateStr();
+    if (!timelineStore[roomId] || timelineStore[roomId].dateStr !== today) {
       timelineStore[roomId] = {
+        dateStr: today,
         highWaterMark: newNum,
         lateList: [],
-        events: [{ num: newNum, ts: nowMs, isLateReturn: false, durationSec: null }],
+        events: [{ num: newNum, ts: nowMs, isLateReturn: false, isQuickSkip: false, durationSec: null }],
         updatedAt: nowMs
       };
       saveTimelineStore();
-      return { isLateReturn: false, advancedNormalBy: 0 };
+      return { isLateReturn: false, prevWasQuickSkip: false, advancedNormalBy: 0 };
     }
 
     const tl = timelineStore[roomId];
     const prevEvt = tl.events[tl.events.length - 1];
     if (prevEvt && prevEvt.num === newNum) {
-      return { isLateReturn: false, advancedNormalBy: 0 };
+      return { isLateReturn: false, prevWasQuickSkip: false, advancedNormalBy: 0 };
     }
 
-    // 結算上一號的實際看診時間
+    let prevWasQuickSkip = false;
+
+    // 結算上一號的實際看診時間，並判斷是否為「瞬間切換（無人到場而過號）」
     if (prevEvt && prevEvt.durationSec === null) {
       const dur = Math.max(0, (nowMs - prevEvt.ts) / 1000);
       prevEvt.durationSec = dur <= MAX_VALID_STEP_SEC ? dur : null;
+
+      if (
+        !prevEvt.isLateReturn &&
+        dur > 0 &&
+        dur <= QUICK_SKIP_SEC &&
+        newNum > prevEvt.num
+      ) {
+        prevEvt.isQuickSkip = true;
+        prevWasQuickSkip = true;
+        if (!tl.lateList.includes(prevEvt.num)) {
+          tl.lateList.push(prevEvt.num);
+          tl.lateList.sort((a, b) => a - b);
+        }
+      }
     }
 
     let isLateReturn = false;
@@ -221,15 +324,14 @@
     if (tl.highWaterMark === null) {
       tl.highWaterMark = newNum;
     } else if (newNum < tl.highWaterMark) {
-      // 號碼往回跳：視為過號回診！
-      // 若差距過大（例如跨時段從 200 重設回 1），則重設時間軸
       if (tl.highWaterMark - newNum > 80) {
+        // 跨診次號碼重設
         tl.highWaterMark = newNum;
         tl.lateList = [];
         tl.events = [];
       } else {
+        // 過號回診！標記在時間軸並從過號列表移除
         isLateReturn = true;
-        // 若該過號在過號列表中，移除它
         const idx = tl.lateList.indexOf(newNum);
         if (idx !== -1) {
           tl.lateList.splice(idx, 1);
@@ -237,7 +339,7 @@
       }
     } else if (newNum > tl.highWaterMark) {
       advancedNormalBy = newNum - tl.highWaterMark;
-      // 若跳號（例如 34 -> 36，跳過 35），將跳過的號碼加入過號列表
+      // 直接跳號（例如 41 -> 43），將中間跳過的號碼加入過號列表
       if (advancedNormalBy > 1 && advancedNormalBy <= 15) {
         for (let skipped = tl.highWaterMark + 1; skipped < newNum; skipped++) {
           if (!tl.lateList.includes(skipped)) {
@@ -253,16 +355,17 @@
       num: newNum,
       ts: nowMs,
       isLateReturn,
+      isQuickSkip: false,
       durationSec: null
     });
 
-    if (tl.events.length > 80) {
+    if (tl.events.length > 100) {
       tl.events.shift();
     }
     tl.updatedAt = nowMs;
     saveTimelineStore();
 
-    return { isLateReturn, advancedNormalBy };
+    return { isLateReturn, prevWasQuickSkip, advancedNormalBy };
   }
 
   // ---------- Dynamic ETA Prediction Engine ----------
@@ -306,13 +409,15 @@
     const deltaSec = (nowMs - sess.lastChangeTs) / 1000;
     const prevWasLate = sess.lastWasLateReturn;
     const currIsLate = Boolean(tlInfo && tlInfo.isLateReturn);
+    const prevWasQuickSkip = Boolean(tlInfo && tlInfo.prevWasQuickSkip);
     const advancedNormalBy = tlInfo ? tlInfo.advancedNormalBy : newNum - oldNum;
 
     sess.lastNum = newNum;
     sess.lastChangeTs = nowMs;
     sess.lastWasLateReturn = currIsLate;
 
-    if (deltaSec < MIN_VALID_STEP_SEC || deltaSec > MAX_VALID_STEP_SEC) {
+    // 若是瞬間跳過（<= 15 秒無人到場）或超過 45 分鐘休診，不拿來拉低/拉高正常單人看診時間
+    if (prevWasQuickSkip || deltaSec < MIN_VALID_CONSULT_SEC || deltaSec > MAX_VALID_STEP_SEC) {
       return;
     }
 
@@ -325,7 +430,7 @@
       updatedAt: null
     };
 
-    // 情況 A：上一位或這一位是「螢幕明確顯示的過號回診」
+    // 情況 A：螢幕明確顯示過號回診
     if (prevWasLate || currIsLate) {
       const singlePatientSec = deltaSec;
       const alphaSess = 0.4;
@@ -367,7 +472,7 @@
         hist.effectiveSecPerNum === null
           ? singlePatientSec
           : alphaHist * singlePatientSec + (1 - alphaHist) * hist.effectiveSecPerNum;
-      hist.recentBaseSamples = [...(hist.recentBaseSamples || []), singlePatientSec].slice(-20);
+      hist.recentBaseSamples = [...(hist.recentBaseSamples || []), singlePatientSec].slice(-25);
       hist.totalSamples = (hist.totalSamples || 0) + 1;
       hist.updatedAt = nowMs;
       historyStats[roomId] = hist;
@@ -444,7 +549,7 @@
         ? inferredNormalSec
         : alphaHist * inferredNormalSec + (1 - alphaHist) * hist.normalSec;
 
-    hist.recentBaseSamples = [...(hist.recentBaseSamples || []), inferredNormalSec].slice(-20);
+    hist.recentBaseSamples = [...(hist.recentBaseSamples || []), inferredNormalSec].slice(-25);
     hist.totalSamples = (hist.totalSamples || 0) + 1;
     hist.updatedAt = nowMs;
 
@@ -452,9 +557,7 @@
     saveHistoryStats();
   }
 
-  function predictWaitTime(roomId, remainingNums) {
-    if (remainingNums <= 0) return null;
-
+  function getRoomPaceSummary(roomId) {
     const sess = sessionStats[roomId];
     const hist = historyStats[roomId];
     const sessCount = sess ? sess.samples.length : 0;
@@ -490,13 +593,8 @@
     }
     lateSlotProb = clamp(lateSlotProb, 0.05, 0.95);
 
-    const possibleLateSlots = Math.floor(remainingNums / 2);
-    const expectedLatePatients = possibleLateSlots * lateSlotProb;
-
-    const minSec = remainingNums * normalSec;
-    const expectedSec = (remainingNums + expectedLatePatients) * normalSec;
-    const maxSec = (remainingNums + possibleLateSlots) * normalSec;
-    const nowMs = Date.now();
+    // 考量每兩號插 1 位過號的綜合平均每號時間
+    const avgSecPerNum = normalSec * (1 + lateSlotProb * 0.5);
 
     return {
       ready: true,
@@ -504,6 +602,28 @@
       sessCount,
       histCount,
       normalSec,
+      avgSecPerNum,
+      avgMinPerNum: avgSecPerNum / 60,
+      lateSlotProb,
+      lateSlotProbPct: Math.round(lateSlotProb * 100)
+    };
+  }
+
+  function predictWaitTime(roomId, remainingNums) {
+    if (remainingNums <= 0) return null;
+    const pace = getRoomPaceSummary(roomId);
+    if (!pace.ready) return pace;
+
+    const possibleLateSlots = Math.floor(remainingNums / 2);
+    const expectedLatePatients = possibleLateSlots * pace.lateSlotProb;
+
+    const minSec = remainingNums * pace.normalSec;
+    const expectedSec = (remainingNums + expectedLatePatients) * pace.normalSec;
+    const maxSec = (remainingNums + possibleLateSlots) * pace.normalSec;
+    const nowMs = Date.now();
+
+    return {
+      ...pace,
       minSec,
       expectedSec,
       maxSec,
@@ -514,14 +634,18 @@
       minTs: nowMs + minSec * 1000,
       maxTs: nowMs + maxSec * 1000,
       etaTimeStr: formatTimeHM(nowMs + expectedSec * 1000),
-      effectiveMinPerNum: expectedSec / remainingNums / 60,
-      lateSlotProbPct: Math.round(lateSlotProb * 100)
+      effectiveMinPerNum: expectedSec / remainingNums / 60
     };
   }
 
   function formatTimeHM(timestampMs) {
     const d = new Date(timestampMs);
     return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  }
+
+  function formatTimeHMS(timestampMs) {
+    const d = new Date(timestampMs);
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
   }
 
   function formatDurationShort(sec) {
@@ -688,6 +812,7 @@
 
   function evaluateRoomChange(room, newNum) {
     const roomCfg = config.rooms[room.id];
+    // 嚴格僅在「已勾選該診間」且「已開啟語音監控」時才播報
     if (!roomCfg || !roomCfg.selected) return;
     if (!monitoringActive) return;
 
@@ -734,6 +859,8 @@
       renderChartTabs();
     }
 
+    applyDomAudioMute();
+
     const nowMs = Date.now();
     let anyChanged = false;
     for (const room of discoveredRooms) {
@@ -747,6 +874,7 @@
         anyChanged = true;
 
         if (newNum !== null && newNum !== oldNum) {
+          // 無論是否開啟語音，皆背景記錄各診間真實速度與時間軸，持續完善預測模型
           const tlInfo = recordTimelineEvent(room.id, newNum, nowMs);
           recordTimingObservation(room.id, oldNum, newNum, nowMs, tlInfo);
           evaluateRoomChange(room, newNum);
@@ -757,7 +885,6 @@
     if (anyChanged || source === 'init') {
       updateRoomBadges();
     }
-    // 定期刷新圖表，讓「目前進行中號碼」的經過時間與現在時間線即時前進
     renderTimelineChart();
     updateLastCheckTime();
   }
@@ -782,6 +909,49 @@
   function startPolling() {
     if (pollTimer) clearInterval(pollTimer);
     pollTimer = setInterval(() => checkAllRooms('poll'), POLL_INTERVAL_MS);
+  }
+
+  // ---------- Tooltip Helpers for Timeline Chart ----------
+  function ensureTooltipEl() {
+    let tip = document.getElementById('mpvr-chart-tooltip');
+    if (!tip) {
+      tip = document.createElement('div');
+      tip.id = 'mpvr-chart-tooltip';
+      document.body.appendChild(tip);
+    }
+    return tip;
+  }
+
+  function bindSvgTooltips(svg) {
+    const tip = ensureTooltipEl();
+    svg.querySelectorAll('[data-tip]').forEach((node) => {
+      node.addEventListener('mouseenter', (e) => {
+        tip.innerHTML = node.getAttribute('data-tip');
+        tip.style.display = 'block';
+        positionTooltip(tip, e);
+      });
+      node.addEventListener('mousemove', (e) => {
+        positionTooltip(tip, e);
+      });
+      node.addEventListener('mouseleave', () => {
+        tip.style.display = 'none';
+      });
+    });
+  }
+
+  function positionTooltip(tip, e) {
+    const pad = 12;
+    let x = e.clientX + pad;
+    let y = e.clientY + pad;
+    const rect = tip.getBoundingClientRect();
+    if (x + rect.width > window.innerWidth - 8) {
+      x = Math.max(8, e.clientX - rect.width - pad);
+    }
+    if (y + rect.height > window.innerHeight - 8) {
+      y = Math.max(8, e.clientY - rect.height - pad);
+    }
+    tip.style.left = `${x}px`;
+    tip.style.top = `${y}px`;
   }
 
   // ---------- Left Timeline Visualization Chart ----------
@@ -824,6 +994,7 @@
 
           <div class="mpvr-chart-legend">
             <span><i class="mpvr-lg-dot normal"></i>一般看診</span>
+            <span><i class="mpvr-lg-dot skip"></i>瞬間過號</span>
             <span><i class="mpvr-lg-dot late"></i>過號回診</span>
             <span><i class="mpvr-lg-dot active"></i>進行中</span>
             <span><i class="mpvr-lg-dot target"></i>預估到號</span>
@@ -898,7 +1069,6 @@
       return;
     }
 
-    // 同步頁籤上的即時號碼
     const tabs = document.querySelectorAll('.mpvr-chart-tab');
     discoveredRooms.forEach((r, idx) => {
       if (tabs[idx]) {
@@ -923,27 +1093,31 @@
       }
     }
 
-    // 2. 計算預測資料與摘要
+    // 2. 計算均速與預測摘要（永遠顯示平均每號看診時間）
+    const pace = getRoomPaceSummary(room.id);
     const baseNum = tl.highWaterMark !== null ? tl.highWaterMark : room.lastNum;
     const rem = myNum !== null && baseNum !== null && myNum > baseNum ? myNum - baseNum : 0;
     const pred = rem > 0 ? predictWaitTime(room.id, rem) : null;
 
     if (summaryEl) {
+      const avgText = pace.ready
+        ? `平均 <strong>${pace.avgMinPerNum.toFixed(1)} 分/號</strong>（單人 ${formatDurationShort(pace.normalSec)}｜本次 ${pace.sessCount} / 歷史 ${pace.histCount} 筆）`
+        : `平均看診時間：<strong>累計跳號中</strong>（尚未有有效樣本）`;
+
+      let targetText = '';
       if (myNum !== null && baseNum !== null) {
         if (rem > 0 && pred && pred.ready) {
-          summaryEl.innerHTML = `目標 <strong>#${myNum}</strong>（還差 ${rem} 號）｜預估 <strong>${pred.etaTimeStr}</strong>（約 ${pred.expectedMin} 分，區間 ${pred.minMin}~${pred.maxMin} 分）`;
+          targetText = `<div>目標 <strong>#${myNum}</strong>（差 ${rem} 號）｜預估 <strong>${pred.etaTimeStr}</strong>（約 ${pred.expectedMin} 分，區間 ${pred.minMin}~${pred.maxMin} 分）</div>`;
         } else if (rem > 0) {
-          summaryEl.innerHTML = `目標 <strong>#${myNum}</strong>（還差 ${rem} 號）｜等待跳號累積數據以推估時間`;
+          targetText = `<div>目標 <strong>#${myNum}</strong>（差 ${rem} 號）｜等待下一次有效跳號即可推估時間</div>`;
         } else if (myNum === baseNum) {
-          summaryEl.innerHTML = `目標 <strong>#${myNum}</strong>｜<span style="color:#dc2626;font-weight:700;">已到號，請到診所報到！</span>`;
+          targetText = `<div>目標 <strong>#${myNum}</strong>｜<span style="color:#dc2626;font-weight:700;">已到號，請到診所報到！</span></div>`;
         } else {
-          summaryEl.innerHTML = `目標 <strong>#${myNum}</strong>｜目前進度 #${baseNum}（已過號）`;
+          targetText = `<div>目標 <strong>#${myNum}</strong>｜目前進度 #${baseNum}（已過號）</div>`;
         }
-      } else {
-        const sess = sessionStats[room.id];
-        const sessCount = sess ? sess.samples.length : 0;
-        summaryEl.innerHTML = `已記錄 <strong>${tl.events.length}</strong> 筆叫號（本次有效樣本 ${sessCount} 筆）｜右側填入「我的號碼」可顯示預測區間`;
       }
+
+      summaryEl.innerHTML = `<div>⏱ ${avgText}</div>${targetText}`;
     }
 
     const events = tl.events || [];
@@ -955,13 +1129,12 @@
       return;
     }
 
-    // 3. 決定時間軸範圍 [minTs, maxTs]
+    // 3. 決定時間軸範圍 [domainStart, domainEnd]
     const firstTs = events[0].ts;
     let maxTs = nowMs;
     if (pred && pred.ready && pred.maxTs > maxTs) {
       maxTs = pred.maxTs;
     }
-    // 確保至少有 2 分鐘的視覺跨度，避免剛開始時所有點擠在一點
     const minSpanMs = 2 * 60 * 1000;
     if (maxTs - firstTs < minSpanMs) {
       maxTs = firstTs + minSpanMs;
@@ -973,35 +1146,55 @@
 
     const rect = wrap.getBoundingClientRect();
     const wrapW = Math.max(260, Math.floor(rect.width) - 4);
-    const wrapH = Math.max(220, Math.floor(rect.height) - 4);
+    const wrapH = Math.max(240, Math.floor(rect.height) - 4);
 
     if (config.chartOrientation === 'horizontal') {
       renderHorizontalSvg(svg, wrapW, wrapH, events, domainStart, domainSpan, nowMs, myNum, leadCount, pred);
     } else {
       renderVerticalSvg(svg, wrapW, wrapH, events, domainStart, domainSpan, nowMs, myNum, leadCount, pred);
     }
+
+    bindSvgTooltips(svg);
+  }
+
+  function buildEventTooltip(ev, isLast, nextEv, nowMs) {
+    const typeLabel = ev.isLateReturn
+      ? '過號回診'
+      : ev.isQuickSkip
+        ? '瞬間跳過（列為過號）'
+        : isLast
+          ? '目前看診中'
+          : '一般看診';
+    const durSec = nextEv
+      ? ev.durationSec ?? (nextEv.ts - ev.ts) / 1000
+      : (nowMs - ev.ts) / 1000;
+    const durLabel = isLast
+      ? `已進行：${formatDurationShort(durSec)}`
+      : `看診耗時：${formatDurationShort(durSec)}`;
+    return escapeHtmlAttr(
+      `<strong>#${ev.num}</strong>（${typeLabel}）<br/>叫號時間：${formatTimeHMS(ev.ts)}<br/>${durLabel}`
+    );
   }
 
   function renderHorizontalSvg(svg, w, h, events, domainStart, domainSpan, nowMs, myNum, leadCount, pred) {
-    const padL = 34;
-    const padR = 26;
-    const padT = 36;
-    const padB = 42;
-    // 若點數多，適度加寬以便水平捲動不擁擠
-    const chartW = Math.max(w, events.length * 52 + 180);
-    const chartH = Math.max(220, h);
-    const axisY = Math.round((chartH - padB + padT) * 0.56);
+    const padL = 36;
+    const padR = 30;
+    const padT = 82; // 預留多層防重疊標籤空間
+    const padB = 46;
+    const chartW = Math.max(w, events.length * 56 + 220);
+    const chartH = Math.max(240, h);
+    const axisY = Math.round(padT + (chartH - padT - padB) * 0.52);
 
     const xOf = (ts) => padL + ((ts - domainStart) / domainSpan) * (chartW - padL - padR);
     const parts = [];
 
-    // 背景網格與時間刻度
-    const tickCount = Math.max(4, Math.min(8, Math.floor(chartW / 85)));
+    // 背景時間刻度
+    const tickCount = Math.max(4, Math.min(9, Math.floor(chartW / 90)));
     for (let i = 0; i <= tickCount; i++) {
       const t = domainStart + (domainSpan * i) / tickCount;
       const x = xOf(t);
       parts.push(
-        `<line x1="${x}" y1="${padT - 12}" x2="${x}" y2="${chartH - padB + 4}" stroke="#e5e7eb" stroke-dasharray="2,3" />`
+        `<line x1="${x}" y1="22" x2="${x}" y2="${chartH - padB + 4}" stroke="#e5e7eb" stroke-dasharray="2,3" />`
       );
       parts.push(
         `<text x="${x}" y="${chartH - padB + 20}" text-anchor="middle" fill="#6b7280" font-size="11">${formatTimeHM(t)}</text>`
@@ -1013,46 +1206,44 @@
       `<line x1="${padL}" y1="${axisY}" x2="${chartW - padR}" y2="${axisY}" stroke="#cbd5e1" stroke-width="2" />`
     );
 
-    // 預測區間與虛線
     const nowX = xOf(nowMs);
+
+    // 預測區間與虛線
     if (pred && pred.ready && myNum !== null) {
       const minX = xOf(pred.minTs);
       const maxX = xOf(pred.maxTs);
       const etaX = xOf(pred.etaTs);
 
-      // 樂觀～保守區間色帶
       parts.push(
         `<rect x="${minX}" y="${axisY - 14}" width="${Math.max(4, maxX - minX)}" height="28" rx="6" fill="rgba(16, 185, 129, 0.14)" stroke="rgba(16, 185, 129, 0.35)" stroke-dasharray="3,2" />`
       );
-      // 從現在連到預估到號的虛線
       parts.push(
         `<line x1="${nowX}" y1="${axisY}" x2="${etaX}" y2="${axisY}" stroke="#10b981" stroke-width="2" stroke-dasharray="5,4" />`
       );
 
-      // 報到提醒點（前 leadCount 號）
       const lastHigh = events.reduce((m, e) => (e.isLateReturn ? m : Math.max(m, e.num)), events[0].num);
       const alertNum = myNum - leadCount;
       if (leadCount > 0 && alertNum > lastHigh) {
         const ratio = (alertNum - lastHigh) / (myNum - lastHigh);
         const alertTs = nowMs + pred.expectedSec * ratio * 1000;
         const alertX = xOf(alertTs);
-        parts.push(`<circle cx="${alertX}" cy="${axisY}" r="5" fill="#f59e0b" stroke="#ffffff" stroke-width="1.5" />`);
+        const alertTip = escapeHtmlAttr(
+          `<strong>🔔 報到提醒點 #${alertNum}</strong><br/>預估時間：${formatTimeHM(alertTs)}`
+        );
         parts.push(
-          `<text x="${alertX}" y="${axisY + 26}" text-anchor="middle" fill="#b45309" font-size="10.5" font-weight="600">報到 #${alertNum}</text>`
+          `<g class="mpvr-marker" data-tip="${alertTip}"><circle cx="${alertX}" cy="${axisY}" r="5.5" fill="#f59e0b" stroke="#ffffff" stroke-width="1.5" /><text x="${alertX}" y="${axisY + 28}" text-anchor="middle" fill="#b45309" font-size="10.5" font-weight="600">報到 #${alertNum}</text></g>`
         );
       }
 
-      // 目標我的號碼標記
-      parts.push(`<circle cx="${etaX}" cy="${axisY}" r="7" fill="#10b981" stroke="#ffffff" stroke-width="2" />`);
-      parts.push(
-        `<text x="${etaX}" y="${axisY - 22}" text-anchor="middle" fill="#047857" font-size="12" font-weight="700">🎯 #${myNum}</text>`
+      const etaTip = escapeHtmlAttr(
+        `<strong>🎯 我的號碼 #${myNum}</strong><br/>預估到號：${pred.etaTimeStr}（約 ${pred.expectedMin} 分）<br/>區間：${pred.minMin}~${pred.maxMin} 分`
       );
       parts.push(
-        `<text x="${etaX}" y="${axisY - 9}" text-anchor="middle" fill="#059669" font-size="10.5">約 ${pred.etaTimeStr}</text>`
+        `<g class="mpvr-marker" data-tip="${etaTip}"><circle cx="${etaX}" cy="${axisY}" r="7" fill="#10b981" stroke="#ffffff" stroke-width="2" /><text x="${etaX}" y="${axisY - 22}" text-anchor="middle" fill="#047857" font-size="12" font-weight="700">🎯 #${myNum}</text><text x="${etaX}" y="${axisY - 9}" text-anchor="middle" fill="#059669" font-size="10.5">約 ${pred.etaTimeStr}</text></g>`
       );
     }
 
-    // 號碼之間的淡淡連線（標示看診時間）
+    // 號碼間淡淡的看診時間連線
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
       const nextEv = events[i + 1];
@@ -1062,55 +1253,98 @@
         ? ev.durationSec ?? (nextEv.ts - ev.ts) / 1000
         : (nowMs - ev.ts) / 1000;
 
-      const lineColor = ev.isLateReturn ? 'rgba(245, 158, 11, 0.45)' : 'rgba(37, 99, 235, 0.35)';
+      const lineColor = ev.isQuickSkip
+        ? 'rgba(148, 163, 184, 0.4)'
+        : ev.isLateReturn
+          ? 'rgba(245, 158, 11, 0.42)'
+          : 'rgba(37, 99, 235, 0.32)';
       parts.push(
         `<line x1="${x1}" y1="${axisY}" x2="${x2}" y2="${axisY}" stroke="${lineColor}" stroke-width="5" stroke-linecap="round" />`
       );
 
-      // 若線段夠寬，在中間顯示淡淡的看診耗時標籤
-      if (x2 - x1 >= 28 && durSec >= 1) {
+      // 線段足夠寬時才在線段下方顯示耗時文字，避免重疊
+      if (x2 - x1 >= 36 && durSec >= 1) {
         const midX = (x1 + x2) / 2;
-        const labelY = i % 2 === 0 ? axisY + 18 : axisY + 31;
+        const durY = axisY + 18;
         parts.push(
-          `<text x="${midX}" y="${labelY}" text-anchor="middle" fill="#64748b" font-size="10">${formatDurationShort(durSec)}</text>`
+          `<text x="${midX}" y="${durY}" text-anchor="middle" fill="#64748b" font-size="10">${formatDurationShort(durSec)}</text>`
         );
       }
     }
 
-    // 實際叫號標記點
+    // 防重疊多層標籤配置（最多 4 層，若位置太近自動往上錯開並畫淡色導引線）
+    const tierOffsets = [15, 31, 47, 63];
+    const tierLastRightX = tierOffsets.map(() => -Infinity);
+
     events.forEach((ev, idx) => {
       const x = xOf(ev.ts);
       const isLast = idx === events.length - 1;
-      const color = isLast ? '#ef4444' : ev.isLateReturn ? '#f59e0b' : '#2563eb';
-      const labelY = idx % 2 === 0 ? axisY - 14 : axisY - 28;
+      const nextEv = events[idx + 1];
+      const color = isLast
+        ? '#ef4444'
+        : ev.isQuickSkip
+          ? '#94a3b8'
+          : ev.isLateReturn
+            ? '#f59e0b'
+            : '#2563eb';
 
-      if (isLast) {
-        parts.push(`<circle cx="${x}" cy="${axisY}" r="11" fill="rgba(239, 68, 68, 0.18)" />`);
+      const numLabel = ev.isLateReturn
+        ? `#${ev.num}過`
+        : ev.isQuickSkip
+          ? `#${ev.num}跳`
+          : `#${ev.num}`;
+      const halfW = numLabel.length * 4.4 + 4;
+
+      // 找第一個不會撞到前一個標籤的層級
+      let chosenTier = 0;
+      let found = false;
+      for (let t = 0; t < tierOffsets.length; t++) {
+        if (x - halfW > tierLastRightX[t] + 6) {
+          chosenTier = t;
+          found = true;
+          break;
+        }
       }
+      if (!found) {
+        // 全部層都較密時，挑最左（空隙最大）的那一層
+        chosenTier = tierLastRightX.indexOf(Math.min(...tierLastRightX));
+      }
+      tierLastRightX[chosenTier] = x + halfW;
 
+      const labelY = axisY - tierOffsets[chosenTier];
+      const tipHtml = buildEventTooltip(ev, isLast, nextEv, nowMs);
+
+      const group = [];
+      if (chosenTier > 0) {
+        group.push(
+          `<line x1="${x}" y1="${axisY - 6}" x2="${x}" y2="${labelY + 3}" stroke="rgba(148, 163, 184, 0.55)" stroke-width="1" stroke-dasharray="2,2" />`
+        );
+      }
+      if (isLast) {
+        group.push(`<circle cx="${x}" cy="${axisY}" r="11" fill="rgba(239, 68, 68, 0.18)" />`);
+      }
       if (ev.isLateReturn) {
-        // 過號回診用菱形標記區分
-        parts.push(
+        group.push(
           `<polygon points="${x},${axisY - 7} ${x + 7},${axisY} ${x},${axisY + 7} ${x - 7},${axisY}" fill="${color}" stroke="#ffffff" stroke-width="1.5" />`
         );
       } else {
-        parts.push(
+        group.push(
           `<circle cx="${x}" cy="${axisY}" r="${isLast ? 6.5 : 5.5}" fill="${color}" stroke="#ffffff" stroke-width="1.5" />`
         );
       }
-
-      const numLabel = ev.isLateReturn ? `#${ev.num}過` : `#${ev.num}`;
-      parts.push(
+      group.push(
         `<text x="${x}" y="${labelY}" text-anchor="middle" fill="${color}" font-size="11.5" font-weight="700">${numLabel}</text>`
       );
+
+      parts.push(`<g class="mpvr-marker" data-tip="${tipHtml}">${group.join('')}</g>`);
     });
 
     // 現在時間垂直指示線
     parts.push(
-      `<line x1="${nowX}" y1="${padT - 8}" x2="${nowX}" y2="${chartH - padB}" stroke="rgba(239, 68, 68, 0.45)" stroke-dasharray="3,3" />`
+      `<line x1="${nowX}" y1="22" x2="${nowX}" y2="${chartH - padB}" stroke="rgba(239, 68, 68, 0.45)" stroke-dasharray="3,3" />`
     );
     parts.push(
-      `<text x="${nowX}" y="${padT - 13}" text-anchor="middle" fill="#dc2626" font-size="10">現在 ${formatTimeHM(nowMs)}</text>`
+      `<text x="${nowX}" y="16" text-anchor="middle" fill="#dc2626" font-size="10">現在 ${formatTimeHM(nowMs)}</text>`
     );
 
     svg.setAttribute('width', String(chartW));
@@ -1121,16 +1355,16 @@
 
   function renderVerticalSvg(svg, w, h, events, domainStart, domainSpan, nowMs, myNum, leadCount, pred) {
     const padT = 28;
-    const padB = 28;
-    const axisX = 76;
+    const padB = 34;
+    const axisX = 72;
     const chartW = Math.max(250, w);
-    const chartH = Math.max(h, events.length * 42 + 160);
+    const chartH = Math.max(h, events.length * 36 + 180);
 
     const yOf = (ts) => padT + ((ts - domainStart) / domainSpan) * (chartH - padT - padB);
     const parts = [];
 
     // 水平時間刻度網格
-    const tickCount = Math.max(4, Math.min(9, Math.floor(chartH / 65)));
+    const tickCount = Math.max(4, Math.min(9, Math.floor(chartH / 68)));
     for (let i = 0; i <= tickCount; i++) {
       const t = domainStart + (domainSpan * i) / tickCount;
       const y = yOf(t);
@@ -1168,66 +1402,98 @@
         const ratio = (alertNum - lastHigh) / (myNum - lastHigh);
         const alertTs = nowMs + pred.expectedSec * ratio * 1000;
         const alertY = yOf(alertTs);
-        parts.push(`<circle cx="${axisX}" cy="${alertY}" r="5" fill="#f59e0b" stroke="#ffffff" stroke-width="1.5" />`);
+        const alertTip = escapeHtmlAttr(
+          `<strong>🔔 報到提醒點 #${alertNum}</strong><br/>預估時間：${formatTimeHM(alertTs)}`
+        );
         parts.push(
-          `<text x="${axisX + 18}" y="${alertY + 4}" fill="#b45309" font-size="11" font-weight="600">🔔 報到提醒 #${alertNum}（約 ${formatTimeHM(alertTs)}）</text>`
+          `<g class="mpvr-marker" data-tip="${alertTip}"><circle cx="${axisX}" cy="${alertY}" r="5.5" fill="#f59e0b" stroke="#ffffff" stroke-width="1.5" /><text x="${axisX + 18}" y="${alertY + 4}" fill="#b45309" font-size="11" font-weight="600">🔔 報到 #${alertNum}（約 ${formatTimeHM(alertTs)}）</text></g>`
         );
       }
 
-      parts.push(`<circle cx="${axisX}" cy="${etaY}" r="7" fill="#10b981" stroke="#ffffff" stroke-width="2" />`);
+      const etaTip = escapeHtmlAttr(
+        `<strong>🎯 我的號碼 #${myNum}</strong><br/>預估到號：${pred.etaTimeStr}（約 ${pred.expectedMin} 分）<br/>區間：${pred.minMin}~${pred.maxMin} 分`
+      );
       parts.push(
-        `<text x="${axisX + 18}" y="${etaY + 4}" fill="#047857" font-size="12" font-weight="700">🎯 我的號碼 #${myNum}（約 ${pred.etaTimeStr}）</text>`
+        `<g class="mpvr-marker" data-tip="${etaTip}"><circle cx="${axisX}" cy="${etaY}" r="7" fill="#10b981" stroke="#ffffff" stroke-width="2" /><text x="${axisX + 18}" y="${etaY + 4}" fill="#047857" font-size="12" font-weight="700">🎯 #${myNum}（約 ${pred.etaTimeStr}）</text></g>`
       );
     }
 
-    // 號碼間的淡淡連線與耗時標註
+    // 號碼間的淡淡看診連線
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
       const nextEv = events[i + 1];
       const y1 = yOf(ev.ts);
       const y2 = nextEv ? yOf(nextEv.ts) : nowY;
-      const durSec = nextEv
-        ? ev.durationSec ?? (nextEv.ts - ev.ts) / 1000
-        : (nowMs - ev.ts) / 1000;
 
-      const lineColor = ev.isLateReturn ? 'rgba(245, 158, 11, 0.45)' : 'rgba(37, 99, 235, 0.35)';
+      const lineColor = ev.isQuickSkip
+        ? 'rgba(148, 163, 184, 0.4)'
+        : ev.isLateReturn
+          ? 'rgba(245, 158, 11, 0.42)'
+          : 'rgba(37, 99, 235, 0.32)';
       parts.push(
         `<line x1="${axisX}" y1="${y1}" x2="${axisX}" y2="${y2}" stroke="${lineColor}" stroke-width="5" stroke-linecap="round" />`
       );
-
-      if (y2 - y1 >= 18 && durSec >= 1) {
-        const midY = (y1 + y2) / 2;
-        parts.push(
-          `<text x="${axisX + 12}" y="${midY + 3}" fill="#64748b" font-size="10">↳ ${formatDurationShort(durSec)}</text>`
-        );
-      }
     }
 
-    // 實際叫號標記點
+    // 縱軸防重疊標籤排版（當兩號時間接近時，文字往下微調並以淡色導引線連接原點）
+    let lastLabelY = -Infinity;
+    const minRowHeight = 18;
+
     events.forEach((ev, idx) => {
       const y = yOf(ev.ts);
       const isLast = idx === events.length - 1;
-      const color = isLast ? '#ef4444' : ev.isLateReturn ? '#f59e0b' : '#2563eb';
+      const nextEv = events[idx + 1];
+      const durSec = nextEv
+        ? ev.durationSec ?? (nextEv.ts - ev.ts) / 1000
+        : (nowMs - ev.ts) / 1000;
+      const color = isLast
+        ? '#ef4444'
+        : ev.isQuickSkip
+          ? '#94a3b8'
+          : ev.isLateReturn
+            ? '#f59e0b'
+            : '#2563eb';
+
+      let labelY = y;
+      if (labelY - lastLabelY < minRowHeight) {
+        labelY = lastLabelY + minRowHeight;
+      }
+      lastLabelY = labelY;
+
+      const tipHtml = buildEventTooltip(ev, isLast, nextEv, nowMs);
+      const group = [];
+
+      if (Math.abs(labelY - y) > 2) {
+        group.push(
+          `<line x1="${axisX + 6}" y1="${y}" x2="${axisX + 16}" y2="${labelY}" stroke="rgba(148, 163, 184, 0.55)" stroke-width="1" stroke-dasharray="2,2" />`
+        );
+      }
 
       if (isLast) {
-        parts.push(`<circle cx="${axisX}" cy="${y}" r="11" fill="rgba(239, 68, 68, 0.18)" />`);
+        group.push(`<circle cx="${axisX}" cy="${y}" r="11" fill="rgba(239, 68, 68, 0.18)" />`);
       }
 
       if (ev.isLateReturn) {
-        parts.push(
+        group.push(
           `<polygon points="${axisX},${y - 7} ${axisX + 7},${y} ${axisX},${y + 7} ${axisX - 7},${y}" fill="${color}" stroke="#ffffff" stroke-width="1.5" />`
         );
       } else {
-        parts.push(
+        group.push(
           `<circle cx="${axisX}" cy="${y}" r="${isLast ? 6.5 : 5.5}" fill="${color}" stroke="#ffffff" stroke-width="1.5" />`
         );
       }
 
-      const tag = ev.isLateReturn ? `#${ev.num}（過號回診）` : `#${ev.num}`;
-      const suffix = isLast ? ' 進行中' : '';
-      parts.push(
-        `<text x="${axisX + 16}" y="${y + 4}" fill="${color}" font-size="11.5" font-weight="700">${tag}${suffix} · ${formatTimeHM(ev.ts)}</text>`
+      const tag = ev.isLateReturn
+        ? `#${ev.num}（過號回診）`
+        : ev.isQuickSkip
+          ? `#${ev.num}（跳過）`
+          : `#${ev.num}`;
+      const durText = durSec >= 1 ? ` · ${formatDurationShort(durSec)}` : '';
+      group.push(
+        `<text x="${axisX + 18}" y="${labelY + 4}" fill="${color}" font-size="11.5" font-weight="700">${tag} ${formatTimeHM(ev.ts)}${durText}</text>`
       );
+
+      parts.push(`<g class="mpvr-marker" data-tip="${tipHtml}">${group.join('')}</g>`);
     });
 
     // 現在時間水平指示線
@@ -1238,17 +1504,17 @@
       `<text x="${chartW - 16}" y="${nowY - 4}" text-anchor="end" fill="#dc2626" font-size="10">現在 ${formatTimeHM(nowMs)}</text>`
     );
 
+    const finalH = Math.max(chartH, lastLabelY + 30);
     svg.setAttribute('width', String(chartW));
-    svg.setAttribute('height', String(chartH));
-    svg.setAttribute('viewBox', `0 0 ${chartW} ${chartH}`);
+    svg.setAttribute('height', String(finalH));
+    svg.setAttribute('viewBox', `0 0 ${chartW} ${finalH}`);
     svg.innerHTML = parts.join('');
   }
 
   // ---------- Right Control Panel UI ----------
   function injectStyles() {
     const css = `
-      /* Right Control Panel */
-      #mpvr-root, #mpvr-chart-root {
+      #mpvr-root, #mpvr-chart-root, #mpvr-chart-tooltip {
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft JhengHei", "Noto Sans TC", sans-serif;
         font-size: 13px;
         color: #1f2937;
@@ -1257,6 +1523,24 @@
       #mpvr-root *, #mpvr-chart-root * {
         box-sizing: border-box;
       }
+      #mpvr-chart-tooltip {
+        position: fixed;
+        display: none;
+        z-index: 1000001;
+        pointer-events: none;
+        background: rgba(15, 23, 42, 0.94);
+        color: #f8fafc;
+        padding: 6px 9px;
+        border-radius: 7px;
+        font-size: 11.5px;
+        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
+        white-space: nowrap;
+      }
+      .mpvr-marker {
+        cursor: pointer;
+      }
+
+      /* Right Control Panel */
       #mpvr-root {
         position: fixed;
         right: 16px;
@@ -1339,7 +1623,6 @@
       }
       .mpvr-chart-card {
         pointer-events: auto;
-        /* 不遮住中央號碼區（中央約留 440px）的前提下盡可能放大 */
         width: clamp(290px, calc(50vw - 230px), 640px);
         max-width: calc(100vw - 28px);
         height: 100%;
@@ -1447,11 +1730,14 @@
         color: #1e293b;
         background: #f1f5f9;
         border-radius: 6px;
-        padding: 5px 8px;
+        padding: 6px 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
       }
       .mpvr-chart-canvas-wrap {
         flex: 1;
-        min-height: 220px;
+        min-height: 240px;
         overflow: auto;
         border: 1px solid #e2e8f0;
         border-radius: 8px;
@@ -1480,6 +1766,7 @@
         border-radius: 50%;
       }
       .mpvr-lg-dot.normal { background: #2563eb; }
+      .mpvr-lg-dot.skip { background: #94a3b8; }
       .mpvr-lg-dot.late { background: #f59e0b; border-radius: 2px; transform: rotate(45deg); }
       .mpvr-lg-dot.active { background: #ef4444; }
       .mpvr-lg-dot.target { background: #10b981; }
@@ -1550,7 +1837,7 @@
       .mpvr-room-item {
         display: flex;
         flex-direction: column;
-        gap: 5px;
+        gap: 4px;
         padding: 7px 0;
         border-bottom: 1px dashed #e5e7eb;
       }
@@ -1593,6 +1880,11 @@
         padding-left: 20px;
         font-size: 12px;
         color: #4b5563;
+      }
+      .mpvr-pace-line {
+        padding-left: 20px;
+        font-size: 11px;
+        color: #475569;
       }
       .mpvr-eta-box {
         margin-left: 20px;
@@ -1681,7 +1973,7 @@
         width: 100%;
       }
       .mpvr-logs {
-        max-height: 92px;
+        max-height: 88px;
         overflow-y: auto;
         font-size: 11px;
         display: flex;
@@ -1734,7 +2026,7 @@
         <div class="mpvr-header" id="mpvr-header">
           <div class="mpvr-title-wrap">
             <span class="mpvr-dot" id="mpvr-dot"></span>
-            <span>🔊 看診語音報號助手 v1.2</span>
+            <span>🔊 看診語音報號助手 v1.3</span>
           </div>
           <button type="button" class="mpvr-toggle-collapse" id="mpvr-collapse-btn">
             ${config.collapsed ? '展開' : '收合'}
@@ -1785,7 +2077,7 @@
           </div>
 
           <div class="mpvr-section">
-            <div class="mpvr-section-title">3. 語音參數</div>
+            <div class="mpvr-section-title">3. 語音與音效參數</div>
             <div class="mpvr-sliders">
               <div class="mpvr-slider-item">
                 <span>語速：<strong id="mpvr-rate-val">${Number(config.rate).toFixed(1)}x</strong></span>
@@ -1803,17 +2095,23 @@
                 <option value="2" ${Number(config.repeat) === 2 ? 'selected' : ''}>2 次</option>
               </select>
             </div>
+            <div class="mpvr-inline-row">
+              <label class="mpvr-radio-label" title="開啟後可防止原網頁對未勾選的診間發出叮咚提示音">
+                <input type="checkbox" id="mpvr-mute-page-audio" ${config.mutePageAudio ? 'checked' : ''} />
+                <span>靜音原網頁叮咚聲（避免未勾選診間出聲）</span>
+              </label>
+            </div>
           </div>
 
           <div class="mpvr-section">
             <div class="mpvr-section-title">最近播報紀錄</div>
             <div class="mpvr-logs" id="mpvr-logs">
-              <div style="color:#9ca3af;">尚無播報紀錄，請點擊「開始語音報號」啟用。</div>
+              <div style="color:#9ca3af;">尚無播報紀錄；即使不開語音，頁面仍會靜音背景學習速度。</div>
             </div>
           </div>
 
           <div class="mpvr-footer">
-            <span id="mpvr-status-text">狀態：待命（尚未啟用語音）</span>
+            <span id="mpvr-status-text">🧠 背景學習中（語音待命）</span>
             <span id="mpvr-last-check">檢查：--:--:--</span>
           </div>
         </div>
@@ -1837,6 +2135,7 @@
     const rateInput = document.getElementById('mpvr-rate-input');
     const volInput = document.getElementById('mpvr-vol-input');
     const repeatSelect = document.getElementById('mpvr-repeat-select');
+    const mutePageAudioEl = document.getElementById('mpvr-mute-page-audio');
 
     const toggleCollapse = () => {
       config.collapsed = !config.collapsed;
@@ -1873,7 +2172,7 @@
         addLog(startMsg, 'info');
       } else {
         if ('speechSynthesis' in window) window.speechSynthesis.cancel();
-        addLog('已暫停語音報號', 'info');
+        addLog('已暫停語音報號（背景學習仍持續進行）', 'info');
       }
     });
 
@@ -1888,7 +2187,7 @@
     });
 
     resetStatsBtn.addEventListener('click', () => {
-      if (!confirm('確定要清除本診所累積的歷史看診速度與時間軸紀錄嗎？')) return;
+      if (!confirm('確定要清除累積的歷史看診速度與今日時間軸紀錄嗎？')) return;
       historyStats = {};
       sessionStats = {};
       timelineStore = {};
@@ -1938,6 +2237,12 @@
       config.repeat = parseInt(repeatSelect.value, 10) || 1;
       saveConfig();
     });
+
+    mutePageAudioEl.addEventListener('change', () => {
+      config.mutePageAudio = mutePageAudioEl.checked;
+      saveConfig();
+      applyDomAudioMute();
+    });
   }
 
   function renderRoomList() {
@@ -1973,6 +2278,7 @@
           </label>
           <span class="mpvr-status-tag" data-role="proximity" style="display:none;"></span>
         </div>
+        <div class="mpvr-pace-line" data-role="pace"></div>
         <div class="mpvr-eta-box" data-role="eta"></div>
       `;
 
@@ -2020,6 +2326,7 @@
 
       const numBadge = item.querySelector('[data-role="num"]');
       const proxTag = item.querySelector('[data-role="proximity"]');
+      const paceLine = item.querySelector('[data-role="pace"]');
       const etaBox = item.querySelector('[data-role="eta"]');
       const roomCfg = config.rooms[room.id] || {};
       const myNum = parseCallNumber(roomCfg.myNumber);
@@ -2027,6 +2334,15 @@
       if (numBadge) {
         numBadge.textContent = `目前：${room.lastRaw || '--'}`;
         numBadge.classList.toggle('inactive', room.lastNum === null);
+      }
+
+      const pace = getRoomPaceSummary(room.id);
+      if (paceLine) {
+        if (pace.ready) {
+          paceLine.textContent = `平均每號：約 ${pace.avgMinPerNum.toFixed(1)} 分（本次 ${pace.sessCount} / 歷史 ${pace.histCount} 筆）`;
+        } else {
+          paceLine.textContent = '平均每號：背景學習中（等待有效跳號）';
+        }
       }
 
       if (proxTag) {
@@ -2062,12 +2378,6 @@
           const pred = predictWaitTime(room.id, diff);
           etaBox.style.display = 'flex';
           if (pred && pred.ready) {
-            const srcLabel =
-              pred.source === 'blended'
-                ? `本次 ${pred.sessCount} 筆 + 歷史 ${pred.histCount} 筆`
-                : pred.source === 'session'
-                  ? `本次偵測 ${pred.sessCount} 筆`
-                  : `依過往歷史 ${pred.histCount} 筆`;
             const rangeText =
               pred.minMin === pred.maxMin
                 ? `約 ${pred.expectedMin} 分`
@@ -2075,13 +2385,13 @@
             etaBox.innerHTML = `
               <div class="mpvr-eta-main">⏱ 預估等待約 ${pred.expectedMin} 分鐘（約 ${pred.etaTimeStr} 到號）</div>
               <div class="mpvr-eta-meta">
-                區間 ${rangeText}（含過號估 ${pred.lateSlotProbPct}%）｜均速 ${pred.effectiveMinPerNum.toFixed(1)} 分/號｜${srcLabel}
+                區間 ${rangeText}（過號插槽估 ${pred.lateSlotProbPct}%）
               </div>
             `;
           } else {
             etaBox.innerHTML = `
-              <div class="mpvr-eta-main">⏱ 動態學習中：等待下一次跳號後開始預測</div>
-              <div class="mpvr-eta-meta">已考量每兩號插一過號規則，累積跳號後將自動保存為往後依據</div>
+              <div class="mpvr-eta-main">⏱ 動態學習中：等待下一次有效跳號後預測</div>
+              <div class="mpvr-eta-meta">已考量每兩號插一過號與瞬間跳號規則</div>
             `;
           }
         } else {
@@ -2103,8 +2413,8 @@
     }
     if (statusText) {
       statusText.textContent = monitoringActive
-        ? '狀態：語音監控中'
-        : '狀態：待命（尚未啟用語音）';
+        ? '🔊 語音監控中 + 背景學習'
+        : '🧠 背景學習中（語音待命）';
     }
   }
 
@@ -2147,8 +2457,14 @@
       .replace(/"/g, '&quot;');
   }
 
+  function escapeHtmlAttr(str) {
+    return escapeHtml(str).replace(/'/g, '&#39;');
+  }
+
   // ---------- Bootstrap ----------
   function init() {
+    applyDomAudioMute = setupPageAudioMuter();
+
     if ('speechSynthesis' in window) {
       refreshVoices();
       window.speechSynthesis.addEventListener('voiceschanged', refreshVoices);
