@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Mainpi 看診進度語音報號助手
 // @namespace    https://github.com/dxgrey/No_Reminder
-// @version      1.7.0
+// @version      1.7.1
 // @description  在 mainpi.com 看診進度頁選擇監控診間、中文自然語音報號、靜音原網頁叮咚聲；提供防重疊可縮放拖曳的動態看診時間軸、全自動星期×診次排班模型、邊界防護與 GitHub Gist 雲端同步
 // @author       dxgrey
 // @match        https://www.mainpi.com/query*
@@ -34,9 +34,9 @@
   const CLOUD_SYNC_DEBOUNCE_MS = 3 * 60 * 1000;
 
   // 時間預測與邊界防護參數
-  const QUICK_SKIP_SEC = 15;
+  const QUICK_SKIP_SEC = 30;
   const MISCLICK_UNDO_SEC = 12; // 進 1 號後 12 秒內退回上一號視為誤按退號
-  const MIN_VALID_CONSULT_SEC = 15;
+  const MIN_VALID_CONSULT_SEC = 30;
   const MAX_VALID_STEP_SEC = 2700; // 45 分鐘以上視為跨診次休診
   const OUTLIER_ABS_SEC = 1200; // 單號超過 20 分鐘（或基準 4.5 倍）視為醫師暫離離群值
   const OUTLIER_RATIO = 4.5;
@@ -731,7 +731,7 @@
         lateList: [],
         events:
           currentNum !== null
-            ? [{ num: currentNum, ts: nowMs, isLateReturn: false, isQuickSkip: false, isOutlier: false, durationSec: null }]
+            ? [{ num: currentNum, ts: nowMs, isLateReturn: false, isQuickSkip: false, isOutlier: false, isInitialSeed: true, durationSec: null }]
             : [],
         updatedAt: nowMs
       };
@@ -779,6 +779,7 @@
         isLateReturn: false,
         isQuickSkip: false,
         isOutlier: false,
+        isInitialSeed: true,
         durationSec: null
       });
       existing.highWaterMark = currentNum;
@@ -850,9 +851,11 @@
     }
 
     let prevWasQuickSkip = false;
+    const prevWasInitialSeed = Boolean(prevEvt && prevEvt.isInitialSeed);
 
     if (prevEvt && prevEvt.durationSec === null) {
-      if (fromReload) {
+      if (fromReload || prevWasInitialSeed) {
+        // 重整期間或剛開頁時的第一筆號碼不知道實際起點：不偽造耗時、不誤判為迅速過號
         prevEvt.durationSec = null;
       } else {
         prevEvt.durationSec = gapSec <= MAX_VALID_STEP_SEC ? gapSec : null;
@@ -928,7 +931,7 @@
     tl.updatedAt = nowMs;
     saveTimelineStore();
 
-    return { isLateReturn, prevWasQuickSkip, isMisclickUndo: false, advancedNormalBy };
+    return { isLateReturn, prevWasQuickSkip, prevWasInitialSeed, isMisclickUndo: false, advancedNormalBy };
   }
 
   // ---------- Dynamic ETA Prediction Engine (3-Tier Day×Period + Outlier Filter) ----------
@@ -1018,13 +1021,20 @@
     const prevWasLate = sess.lastWasLateReturn;
     const currIsLate = Boolean(tlInfo && tlInfo.isLateReturn);
     const prevWasQuickSkip = Boolean(tlInfo && tlInfo.prevWasQuickSkip);
+    const prevWasInitialSeed = Boolean(tlInfo && tlInfo.prevWasInitialSeed);
     const advancedNormalBy = tlInfo ? tlInfo.advancedNormalBy : newNum - oldNum;
 
     sess.lastNum = newNum;
     sess.lastChangeTs = nowMs;
     sess.lastWasLateReturn = currIsLate;
 
-    if (prevWasQuickSkip || deltaSec < MIN_VALID_CONSULT_SEC || deltaSec > MAX_VALID_STEP_SEC) {
+    // 剛開頁當下看到的第一號因不知先前已看多久，不把半截殘餘時間拿去訓練模型
+    if (
+      prevWasQuickSkip ||
+      prevWasInitialSeed ||
+      deltaSec < MIN_VALID_CONSULT_SEC ||
+      deltaSec > MAX_VALID_STEP_SEC
+    ) {
       return;
     }
 
