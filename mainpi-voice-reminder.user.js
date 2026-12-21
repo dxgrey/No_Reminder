@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Mainpi 看診進度語音報號助手
 // @namespace    https://github.com/dxgrey/No_Reminder
-// @version      1.7.1
+// @version      1.7.2
 // @description  在 mainpi.com 看診進度頁選擇監控診間、中文自然語音報號、靜音原網頁叮咚聲；提供防重疊可縮放拖曳的動態看診時間軸、全自動星期×診次排班模型、邊界防護與 GitHub Gist 雲端同步
 // @author       dxgrey
 // @match        https://www.mainpi.com/query*
@@ -41,6 +41,8 @@
   const OUTLIER_ABS_SEC = 1200; // 單號超過 20 分鐘（或基準 4.5 倍）視為醫師暫離離群值
   const OUTLIER_RATIO = 4.5;
   const STALL_WARN_MS = 15 * 60 * 1000; // 開診中超過 15 分鐘無變動時提醒檢查
+  const AUTO_CLOSE_IDLE_MS = 45 * 60 * 1000; // 超過 45 分鐘無變動自動推定休診（忘記歸零 --）
+  const AUTO_CLOSE_NIGHT_IDLE_MS = 25 * 60 * 1000; // 21:30 後超過 25 分鐘無變動自動推定已下班休診
   const MAX_VALID_JUMP = 10;
   const LATE_INSERT_RATIO_MIN = 1.65;
   const LATE_INSERT_RATIO_MAX = 3.5;
@@ -255,6 +257,7 @@
           dayKey: data.dayKey || getDayKey(new Date(firstTs)),
           sessionPeriod: data.sessionPeriod || inferPeriodFromHour(new Date(firstTs), firstEvt ? firstEvt.num : null),
           isClosed: Boolean(data.isClosed),
+          autoClosed: Boolean(data.autoClosed),
           highWaterMark: data.highWaterMark ?? null,
           lateList: normalizeLateList(data.lateList, data.updatedAt || now),
           events: Array.isArray(data.events) ? data.events : [],
@@ -696,23 +699,50 @@
     return false;
   }
 
-  function markRoomSessionClosed(roomId, nowMs) {
+  function markRoomSessionClosed(roomId, nowMs, options = {}) {
     const tl = timelineStore[roomId];
     if (!tl) return;
+    const autoClosed = Boolean(options && options.autoClosed);
     if (!tl.isClosed) {
       const prevEvt = tl.events[tl.events.length - 1];
       if (prevEvt && prevEvt.durationSec === null) {
-        const dur = Math.max(0, (nowMs - prevEvt.ts) / 1000);
-        prevEvt.durationSec = dur <= MAX_VALID_STEP_SEC ? dur : null;
+        if (autoClosed) {
+          // 下班忘記歸零 -- 的最後一號不知道實際結束時間，不偽造超長耗時
+          prevEvt.durationSec = null;
+        } else {
+          const dur = Math.max(0, (nowMs - prevEvt.ts) / 1000);
+          prevEvt.durationSec = dur <= MAX_VALID_STEP_SEC ? dur : null;
+        }
       }
       tl.isClosed = true;
-      tl.updatedAt = nowMs;
+      tl.autoClosed = autoClosed;
+      tl.updatedAt = autoClosed && prevEvt ? prevEvt.ts : nowMs;
       saveTimelineStore();
     }
     if (sessionStats[roomId]) {
       sessionStats[roomId].lastNum = null;
       sessionStats[roomId].lastChangeTs = null;
     }
+  }
+
+  function checkAutoCloseStaleRoom(room, nowMs) {
+    const tl = timelineStore[room.id];
+    if (!tl || tl.isClosed || room.lastNum === null) return false;
+    const lastEvt = tl.events && tl.events.length ? tl.events[tl.events.length - 1] : null;
+    if (!lastEvt) return false;
+
+    const idleMs = nowMs - lastEvt.ts;
+    const nowDate = new Date(nowMs);
+    const mins = nowDate.getHours() * 60 + nowDate.getMinutes();
+    const isAfterClosingHour = mins >= 21 * 60 + 30 || mins < 7 * 60;
+    const threshold = isAfterClosingHour ? AUTO_CLOSE_NIGHT_IDLE_MS : AUTO_CLOSE_IDLE_MS;
+
+    if (idleMs >= threshold) {
+      markRoomSessionClosed(room.id, nowMs, { autoClosed: true });
+      addLog(`${room.speechName}已久無變動，自動推定本診段結束（可能未歸零 --）`, 'info');
+      return true;
+    }
+    return false;
   }
 
   function ensureRoomTimeline(roomId, currentNum, nowMs) {
@@ -754,13 +784,19 @@
     }
 
     if (existing.isClosed) {
-      // 由休診（--）重新開診，視為新診段開始（換診段號碼一定從頭）
+      // 若為「未歸零 --」造成的自動推定休診，且號碼仍停在同一個舊號碼，保持推定休診不重啟
+      const lastEvt = existing.events && existing.events.length ? existing.events[existing.events.length - 1] : null;
+      if (existing.autoClosed && lastEvt && lastEvt.num === currentNum) {
+        return existing;
+      }
+      // 由休診（--）或新號碼重新開診，視為新診段開始（換診段號碼一定從頭）
       existing.isClosed = false;
+      existing.autoClosed = false;
       existing.sessionPeriod = inferPeriodFromHour(new Date(nowMs), currentNum);
       existing.highWaterMark = currentNum;
       existing.lateList = [];
       existing.events = [
-        { num: currentNum, ts: nowMs, isLateReturn: false, isQuickSkip: false, isOutlier: false, durationSec: null }
+        { num: currentNum, ts: nowMs, isLateReturn: false, isQuickSkip: false, isOutlier: false, isInitialSeed: true, durationSec: null }
       ];
       existing.updatedAt = nowMs;
       saveTimelineStore();
@@ -881,11 +917,12 @@
       tl.sessionPeriod = inferPeriodFromHour(new Date(nowMs), newNum);
     } else if (newNum < tl.highWaterMark) {
       // 換診段開診時號碼會從頭起算（例如 84 -> 1 或 260 -> 201）：
-      // 僅在「已中斷 > 45 分鐘」或「處於午/晚診開診交界時段且號碼歸回前 5 號」時才判定換診，
+      // 僅在「已中斷 > 45 分鐘」或「處於早/午/晚診開診交界時段且號碼歸回前 5 號」時才判定換診，
       // 避免正常看診中途較前面的過號（如 #8）回診被誤判成換診重設！
       const nowDate = new Date(nowMs);
       const mins = nowDate.getHours() * 60 + nowDate.getMinutes();
       const inHandoffWindow =
+        (mins >= 7 * 60 + 30 && mins <= 9 * 60) ||
         (mins >= 14 * 60 + 45 && mins <= 15 * 60 + 30) ||
         (mins >= 18 * 60 + 15 && mins <= 19 * 60 + 45);
       const newPosInBlock = ((newNum - 1) % 100) + 1;
@@ -1596,8 +1633,7 @@
         lastAnyRoomChangeTs = nowMs;
 
         if (newNum === null && oldNum !== null) {
-          // 邊界防護 #1：號碼變成 -- 表示本診段結束
-          markRoomSessionClosed(room.id, nowMs);
+          markRoomSessionClosed(room.id, nowMs, { autoClosed: false });
           addLog(`${room.speechName}已顯示 --，本診段結束`, 'info');
         } else if (newNum !== null && newNum !== oldNum) {
           const tlInfo = recordTimelineEvent(room.id, newNum, nowMs, { fromThrottled });
@@ -1606,6 +1642,8 @@
             evaluateRoomChange(room, newNum);
           }
         }
+      } else if (checkAutoCloseStaleRoom(room, nowMs)) {
+        anyChanged = true;
       }
     }
 
@@ -2021,7 +2059,10 @@
 
       let targetText = '';
       if (isClosed) {
-        targetText = `<div style="color:#64748b;font-weight:600;">🌙 目前顯示 --，本診段已結束／尚未開診</div>`;
+        const closedMsg = tl.autoClosed
+          ? '🌙 久無跳號，自動推定本診段已結束（可能下班未歸零 --）'
+          : '🌙 目前顯示 --，本診段已結束／尚未開診';
+        targetText = `<div style="color:#64748b;font-weight:600;">${closedMsg}</div>`;
       } else if (myNum !== null && baseNum !== null) {
         if (rem > 0 && pred && pred.ready) {
           targetText = `<div>目標 <strong>#${myNum}</strong>（差 ${rem} 號，最多插 ${pred.maxLateSlots} 過號）｜預估 <strong>${pred.etaTimeStr}</strong>（約 ${pred.expectedMin} 分，區間 ${pred.minMin}~${pred.maxMin} 分）</div>`;
