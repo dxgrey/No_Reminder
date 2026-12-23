@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Mainpi 看診進度語音報號助手
 // @namespace    https://github.com/dxgrey/No_Reminder
-// @version      1.9.0
+// @version      1.9.1
 // @description  在 mainpi.com 看診進度頁選擇監控診間、中文自然語音報號、靜音原網頁叮咚聲；採 E2E 宏觀實測＋人數守恆微觀結構雙軌預測模型、誤差自測、可縮放拖曳時間軸與 GitHub Gist 雲端同步
 // @author       dxgrey
 // @match        https://www.mainpi.com/query*
@@ -452,6 +452,124 @@
     });
   }
 
+  function getTodayTimelineSnapshot() {
+    const today = getTodayDateStr();
+    const now = Date.now();
+    const snap = {};
+    for (const [roomId, tl] of Object.entries(timelineStore || {})) {
+      if (tl && tl.dateStr === today && tl.updatedAt && now - tl.updatedAt < TIMELINE_TTL_MS) {
+        snap[roomId] = structuredCloneSafe(tl);
+      }
+    }
+    return snap;
+  }
+
+  function mergeTimelineStore(localTl, remoteTl) {
+    const today = getTodayDateStr();
+    const now = Date.now();
+    const merged = {};
+    const roomIds = new Set([
+      ...Object.keys(localTl || {}),
+      ...Object.keys(remoteTl || {})
+    ]);
+
+    for (const roomId of roomIds) {
+      const l = localTl && localTl[roomId];
+      const r = remoteTl && remoteTl[roomId];
+      const lValid = l && l.dateStr === today && l.updatedAt && now - l.updatedAt < TIMELINE_TTL_MS;
+      const rValid = r && r.dateStr === today && r.updatedAt && now - r.updatedAt < TIMELINE_TTL_MS;
+
+      if (!lValid && !rValid) continue;
+      if (lValid && !rValid) {
+        merged[roomId] = structuredCloneSafe(l);
+        continue;
+      }
+      if (!lValid && rValid) {
+        merged[roomId] = structuredCloneSafe(r);
+        continue;
+      }
+
+      // 兩邊皆為今日有效紀錄：若不同診次（例如本機已進入晚診、雲端還是早診），保留較新的那方
+      if (l.sessionPeriod !== r.sessionPeriod) {
+        merged[roomId] = structuredCloneSafe((l.updatedAt || 0) >= (r.updatedAt || 0) ? l : r);
+        continue;
+      }
+
+      // 同日同診段：依號碼與過號標記合併去重，優先保留 startKnown=true 與較早的絕對叫號時間 ts
+      const evtMap = new Map();
+      const upsertEvt = (ev) => {
+        if (!ev || !Number.isFinite(ev.num) || !Number.isFinite(ev.ts)) return;
+        const key = `${ev.num}_${ev.isLateReturn ? 'L' : 'N'}`;
+        const prev = evtMap.get(key);
+        if (!prev) {
+          evtMap.set(key, structuredCloneSafe(ev));
+          return;
+        }
+        const prevKnown = prev.startKnown !== false && !prev.isInitialSeed;
+        const evKnown = ev.startKnown !== false && !ev.isInitialSeed;
+        if (evKnown && !prevKnown) {
+          evtMap.set(key, {
+            ...structuredCloneSafe(ev),
+            durationSec: ev.durationSec ?? prev.durationSec ?? null
+          });
+        } else if (evKnown === prevKnown && ev.ts < prev.ts) {
+          evtMap.set(key, {
+            ...structuredCloneSafe(ev),
+            durationSec: ev.durationSec ?? prev.durationSec ?? null
+          });
+        } else if (prev.durationSec == null && ev.durationSec != null) {
+          prev.durationSec = ev.durationSec;
+        }
+      };
+
+      (r.events || []).forEach(upsertEvt);
+      (l.events || []).forEach(upsertEvt);
+
+      const events = Array.from(evtMap.values())
+        .sort((a, b) => a.ts - b.ts)
+        .slice(-100);
+
+      // 合併過號列表（排除已在事件中過號回診的號碼）
+      const returnedSet = new Set(events.filter((e) => e.isLateReturn).map((e) => e.num));
+      const lateMap = new Map();
+      for (const item of [...normalizeLateList(r.lateList, r.updatedAt || now), ...normalizeLateList(l.lateList, l.updatedAt || now)]) {
+        if (!returnedSet.has(item.num)) {
+          const ex = lateMap.get(item.num);
+          if (!ex || item.addedAt < ex.addedAt) lateMap.set(item.num, item);
+        }
+      }
+
+      const highWaterMark = events.reduce(
+        (m, e) => (e.isLateReturn ? m : Math.max(m, e.num)),
+        Math.max(l.highWaterMark ?? -1, r.highWaterMark ?? -1)
+      );
+
+      merged[roomId] = {
+        dateStr: today,
+        dayKey: l.dayKey || r.dayKey || getDayKey(new Date(now)),
+        sessionPeriod: l.sessionPeriod,
+        isClosed: Boolean((l.updatedAt || 0) >= (r.updatedAt || 0) ? l.isClosed : r.isClosed),
+        autoClosed: Boolean((l.updatedAt || 0) >= (r.updatedAt || 0) ? l.autoClosed : r.autoClosed),
+        highWaterMark: highWaterMark >= 0 ? highWaterMark : null,
+        lateList: Array.from(lateMap.values()).sort((a, b) => a.num - b.num),
+        events,
+        updatedAt: Math.max(l.updatedAt || 0, r.updatedAt || 0)
+      };
+    }
+    return merged;
+  }
+
+  function syncSessionStartFromTimeline(roomId) {
+    const tl = timelineStore[roomId];
+    const sess = sessionStats[roomId];
+    if (!tl || !sess || !tl.events || !tl.events.length) return;
+    const lastEvt = tl.events[tl.events.length - 1];
+    if (lastEvt && sess.lastNum === lastEvt.num) {
+      sess.lastChangeTs = lastEvt.ts;
+      sess.lastWasLateReturn = Boolean(lastEvt.isLateReturn);
+    }
+  }
+
   function updateCloudStatusUI(text) {
     cloudConfig.lastSyncStatus = text;
     saveCloudConfig();
@@ -489,7 +607,12 @@
             files: {
               [filename]: {
                 content: JSON.stringify(
-                  { schemaVersion: 3, updatedAt: Date.now(), historyStats },
+                  {
+                    schemaVersion: 4,
+                    updatedAt: Date.now(),
+                    historyStats,
+                    timelineStore: getTodayTimelineSnapshot()
+                  },
                   null,
                   2
                 )
@@ -521,9 +644,15 @@
           if (remoteStats && typeof remoteStats === 'object') {
             historyStats = mergeHistoryStats(historyStats, remoteStats);
             saveHistoryStats();
-            updateRoomBadges();
-            renderTimelineChart();
           }
+          if (parsed && parsed.timelineStore && typeof parsed.timelineStore === 'object') {
+            timelineStore = mergeTimelineStore(timelineStore, parsed.timelineStore);
+            saveTimelineStore();
+            // 同步更新各診間 session 起點為合併後的絕對叫號時間戳
+            discoveredRooms.forEach((r) => syncSessionStartFromTimeline(r.id));
+          }
+          updateRoomBadges();
+          renderTimelineChart();
         } catch (parseErr) {
           console.warn('[MPVR] 雲端 Gist 內容非有效 JSON:', parseErr);
         }
@@ -537,7 +666,12 @@
           files: {
             [filename]: {
               content: JSON.stringify(
-                { schemaVersion: 3, updatedAt: Date.now(), historyStats },
+                {
+                  schemaVersion: 4,
+                  updatedAt: Date.now(),
+                  historyStats,
+                  timelineStore: getTodayTimelineSnapshot()
+                },
                 null,
                 2
               )
@@ -770,7 +904,7 @@
         lateList: [],
         events:
           currentNum !== null
-            ? [{ num: currentNum, ts: nowMs, isLateReturn: false, isQuickSkip: false, isOutlier: false, isInitialSeed: true, durationSec: null }]
+            ? [{ num: currentNum, ts: nowMs, isLateReturn: false, isQuickSkip: false, isOutlier: false, isInitialSeed: true, startKnown: false, durationSec: null }]
             : [],
         updatedAt: nowMs
       };
@@ -805,7 +939,7 @@
       existing.highWaterMark = currentNum;
       existing.lateList = [];
       existing.events = [
-        { num: currentNum, ts: nowMs, isLateReturn: false, isQuickSkip: false, isOutlier: false, isInitialSeed: true, durationSec: null }
+        { num: currentNum, ts: nowMs, isLateReturn: false, isQuickSkip: false, isOutlier: false, isInitialSeed: true, startKnown: false, durationSec: null }
       ];
       existing.updatedAt = nowMs;
       saveTimelineStore();
@@ -825,6 +959,7 @@
         isQuickSkip: false,
         isOutlier: false,
         isInitialSeed: true,
+        startKnown: false,
         durationSec: null
       });
       existing.highWaterMark = currentNum;
@@ -896,11 +1031,12 @@
     }
 
     let prevWasQuickSkip = false;
-    const prevWasInitialSeed = Boolean(prevEvt && prevEvt.isInitialSeed);
+    const prevWasInitialSeed = Boolean(prevEvt && (prevEvt.isInitialSeed || prevEvt.startKnown === false));
+    const actualDurationSec = prevEvt ? Math.max(0, (nowMs - prevEvt.ts) / 1000) : null;
 
     if (prevEvt && prevEvt.durationSec === null) {
       if (fromReload || prevWasInitialSeed) {
-        // 重整期間或剛開頁時的第一筆號碼不知道實際起點：不偽造耗時、不誤判為迅速過號
+        // 重整期間或剛開頁時起點未知的號碼：不偽造耗時、不誤判為迅速過號
         prevEvt.durationSec = null;
       } else {
         prevEvt.durationSec = gapSec <= MAX_VALID_STEP_SEC ? gapSec : null;
@@ -968,6 +1104,8 @@
       isLateReturn,
       isQuickSkip: false,
       isOutlier: false,
+      isInitialSeed: fromReload,
+      startKnown: !fromReload,
       durationSec: null
     });
 
@@ -977,21 +1115,37 @@
     tl.updatedAt = nowMs;
     saveTimelineStore();
 
-    return { isLateReturn, prevWasQuickSkip, prevWasInitialSeed, isMisclickUndo: false, advancedNormalBy };
+    return {
+      isLateReturn,
+      prevWasQuickSkip,
+      prevWasInitialSeed,
+      actualDurationSec,
+      isMisclickUndo: false,
+      advancedNormalBy
+    };
   }
 
   // ---------- Dynamic ETA Prediction Engine (3-Tier Day×Period + Outlier Filter) ----------
   function ensureRoomSessionStats(roomId, currentNum, nowMs) {
     if (!sessionStats[roomId]) {
+      // 以叫號時間軸中的絕對時間戳作為該號起點，避免重整頁面後誤用重整時間當起點
+      const tl = timelineStore[roomId];
+      const lastEvt = tl && tl.events && tl.events.length ? tl.events[tl.events.length - 1] : null;
+      const startTs =
+        lastEvt && lastEvt.num === currentNum
+          ? lastEvt.ts
+          : currentNum !== null
+            ? nowMs
+            : null;
       sessionStats[roomId] = {
         lastNum: currentNum,
-        lastChangeTs: currentNum !== null ? nowMs : null,
-        lastWasLateReturn: false,
+        lastChangeTs: startTs,
+        lastWasLateReturn: Boolean(lastEvt && lastEvt.num === currentNum && lastEvt.isLateReturn),
         samples: [],
         normalSamples: [],
-        recentSteps: [], // E2E 宏觀滑動視窗（最近 20 次正常推進）
-        pendingPredictions: {}, // 自動回測：記錄先前對未來某號的預測時刻
-        predictionErrors: [], // 自動回測：最近 15 次絕對誤差（秒）
+        recentSteps: [],
+        pendingPredictions: {},
+        predictionErrors: [],
         lateChecks: 0,
         lateHits: 0,
         ewmaNormalSec: null,
@@ -1161,7 +1315,11 @@
       return;
     }
 
-    const deltaSec = (nowMs - sess.lastChangeTs) / 1000;
+    // 直接採用叫號時間軸算出的絕對時間差（避免相對計時在重整後失真）
+    const deltaSec =
+      tlInfo && typeof tlInfo.actualDurationSec === 'number'
+        ? tlInfo.actualDurationSec
+        : (nowMs - sess.lastChangeTs) / 1000;
     const prevWasLate = sess.lastWasLateReturn;
     const currIsLate = Boolean(tlInfo && tlInfo.isLateReturn);
     const prevWasQuickSkip = Boolean(tlInfo && tlInfo.prevWasQuickSkip);
@@ -1742,8 +1900,9 @@
         };
       }
 
-      ensureRoomSessionStats(id, num, nowMs);
+      // 先確保時間軸已載入，再讓 sessionStats 繼承時間軸裡的絕對叫號時間戳
       ensureRoomTimeline(id, num, nowMs);
+      ensureRoomSessionStats(id, num, nowMs);
 
       return {
         id,
