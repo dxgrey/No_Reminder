@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Mainpi 看診進度語音報號助手
 // @namespace    https://github.com/dxgrey/No_Reminder
-// @version      1.8.0
-// @description  在 mainpi.com 看診進度頁選擇監控診間、中文自然語音報號、靜音原網頁叮咚聲；提供防重疊可縮放拖曳的動態看診時間軸、預測後續號碼可視化、全自動排班模型與 GitHub Gist 雲端同步
+// @version      1.9.0
+// @description  在 mainpi.com 看診進度頁選擇監控診間、中文自然語音報號、靜音原網頁叮咚聲；採 E2E 宏觀實測＋人數守恆微觀結構雙軌預測模型、誤差自測、可縮放拖曳時間軸與 GitHub Gist 雲端同步
 // @author       dxgrey
 // @match        https://www.mainpi.com/query*
 // @downloadURL  https://raw.githubusercontent.com/dxgrey/No_Reminder/main/mainpi-voice-reminder.user.js
@@ -47,6 +47,7 @@
   const LATE_INSERT_RATIO_MIN = 1.65;
   const LATE_INSERT_RATIO_MAX = 3.5;
   const DEFAULT_LATE_SLOT_PROB = 0.35;
+  const DEFAULT_SKIP_RATE = 0.12; // 初始未到場／跳號率先驗（12%）
 
   const PERIOD_LABELS = {
     morning: '早診',
@@ -360,6 +361,13 @@
         0.05,
         0.95
       ),
+      skipRate: clamp(
+        blend(localB.skipRate, remoteB.skipRate, DEFAULT_SKIP_RATE),
+        0.0,
+        0.5
+      ),
+      macroSecPerNum: blend(localB.macroSecPerNum, remoteB.macroSecPerNum, null),
+      macroSamples: Math.max(Number(localB.macroSamples) || 0, Number(remoteB.macroSamples) || 0),
       totalSamples: Math.max(lCount, rCount),
       recentBaseSamples: mergedRecent,
       updatedAt: Math.max(lTs, rTs)
@@ -981,6 +989,9 @@
         lastWasLateReturn: false,
         samples: [],
         normalSamples: [],
+        recentSteps: [], // E2E 宏觀滑動視窗（最近 20 次正常推進）
+        pendingPredictions: {}, // 自動回測：記錄先前對未來某號的預測時刻
+        predictionErrors: [], // 自動回測：最近 15 次絕對誤差（秒）
         lateChecks: 0,
         lateHits: 0,
         ewmaNormalSec: null,
@@ -996,10 +1007,105 @@
       normalSec: null,
       effectiveSecPerNum: null,
       lateInsertProb: DEFAULT_LATE_SLOT_PROB,
+      skipRate: DEFAULT_SKIP_RATE,
+      macroSecPerNum: null,
+      macroSamples: 0,
       totalSamples: 0,
       recentBaseSamples: [],
       updatedAt: null
     };
+  }
+
+  function updateHistoryMacroAndSkip(bucket, { macroSecPerNum, skipRate, nowMs }) {
+    if (macroSecPerNum !== null && Number.isFinite(macroSecPerNum)) {
+      const mCount = Number(bucket.macroSamples) || 0;
+      const alphaM = mCount < 6 ? 0.35 : 0.18;
+      bucket.macroSecPerNum =
+        bucket.macroSecPerNum == null
+          ? macroSecPerNum
+          : alphaM * macroSecPerNum + (1 - alphaM) * bucket.macroSecPerNum;
+      bucket.macroSamples = mCount + 1;
+    }
+    if (skipRate !== null && Number.isFinite(skipRate)) {
+      const alphaS = (bucket.totalSamples || 0) < 10 ? 0.25 : 0.15;
+      bucket.skipRate = clamp(
+        alphaS * skipRate + (1 - alphaS) * (bucket.skipRate ?? DEFAULT_SKIP_RATE),
+        0.0,
+        0.5
+      );
+    }
+    bucket.updatedAt = nowMs;
+  }
+
+  function recordMacroAndBacktest(roomId, newNum, deltaSec, advancedNormalBy, skippedCount, isOutlier, nowMs) {
+    const sess = sessionStats[roomId];
+    if (!sess) return;
+
+    // 1. 回測檢查：若先前曾預測過 newNum 的到號時刻，結算絕對誤差
+    if (sess.pendingPredictions && sess.pendingPredictions[newNum]) {
+      const snap = sess.pendingPredictions[newNum];
+      const absErrSec = Math.abs(nowMs - snap.predictedTs) / 1000;
+      if (absErrSec <= 3600) {
+        sess.predictionErrors.push(absErrSec);
+        if (sess.predictionErrors.length > 15) sess.predictionErrors.shift();
+      }
+      delete sess.pendingPredictions[newNum];
+    }
+    // 清理已經過去的舊預測快照
+    for (const k of Object.keys(sess.pendingPredictions || {})) {
+      if (Number(k) < newNum) delete sess.pendingPredictions[k];
+    }
+
+    // 2. 寫入 E2E 宏觀滑動視窗（包含 0 秒跳號、正常號與插過號耗時，只排除極端 >45 分休診）
+    if (advancedNormalBy > 0 && advancedNormalBy <= MAX_VALID_JUMP && deltaSec > 0 && deltaSec <= MAX_VALID_STEP_SEC) {
+      sess.recentSteps.push({
+        advanced: advancedNormalBy,
+        skipped: Math.max(0, Math.min(advancedNormalBy, skippedCount)),
+        wallSec: deltaSec,
+        isOutlier: Boolean(isOutlier)
+      });
+      if (sess.recentSteps.length > 20) sess.recentSteps.shift();
+
+      const validSteps = sess.recentSteps.filter((st) => !st.isOutlier);
+      const totalAdv = validSteps.reduce((s, st) => s + st.advanced, 0);
+      const totalWall = validSteps.reduce((s, st) => s + st.wallSec, 0);
+      const totalSkip = validSteps.reduce((s, st) => s + st.skipped, 0);
+
+      if (totalAdv >= 4 && totalWall >= MIN_VALID_CONSULT_SEC) {
+        const macroSecPerNum = totalWall / totalAdv;
+        const skipRate = clamp(totalSkip / totalAdv, 0, 0.5);
+        const slotInfo = getRoomSlotInfo(roomId);
+        const hist = historyStats[roomId] || { ...createEmptyBucket(), periods: {}, slots: {} };
+        hist.periods = hist.periods || {};
+        hist.slots = hist.slots || {};
+        const periodHist = hist.periods[slotInfo.period] || createEmptyBucket();
+        const slotHist = hist.slots[slotInfo.slotKey] || createEmptyBucket();
+
+        const mPayload = { macroSecPerNum, skipRate, nowMs };
+        updateHistoryMacroAndSkip(hist, mPayload);
+        updateHistoryMacroAndSkip(periodHist, mPayload);
+        updateHistoryMacroAndSkip(slotHist, mPayload);
+
+        hist.periods[slotInfo.period] = periodHist;
+        hist.slots[slotInfo.slotKey] = slotHist;
+        historyStats[roomId] = hist;
+        saveHistoryStats();
+      }
+    }
+
+    // 3. 拍下對未來 +3 號與 +5 號的預測時刻，供後續自動回測誤差
+    const pace = getRoomPaceSummary(roomId);
+    if (pace && pace.ready && pace.avgSecPerNum > 0) {
+      for (const offset of [3, 5]) {
+        const target = newNum + offset;
+        if (!sess.pendingPredictions[target]) {
+          sess.pendingPredictions[target] = {
+            predictedTs: nowMs + offset * pace.avgSecPerNum * 1000,
+            createdAt: nowMs
+          };
+        }
+      }
+    }
   }
 
   function updateHistoryBucket(bucket, { secPerNum, inferredNormalSec, lateSignal, nowMs }) {
@@ -1067,12 +1173,16 @@
     sess.lastWasLateReturn = currIsLate;
 
     // 剛開頁當下看到的第一號因不知先前已看多久，不把半截殘餘時間拿去訓練模型
-    if (
-      prevWasQuickSkip ||
-      prevWasInitialSeed ||
-      deltaSec < MIN_VALID_CONSULT_SEC ||
-      deltaSec > MAX_VALID_STEP_SEC
-    ) {
+    if (prevWasInitialSeed || deltaSec > MAX_VALID_STEP_SEC) {
+      return;
+    }
+
+    // 即使本次是 30 秒內瞬間跳過（prevWasQuickSkip），也要計入 E2E 宏觀視窗與跳號率！
+    if (prevWasQuickSkip || deltaSec < MIN_VALID_CONSULT_SEC) {
+      if (advancedNormalBy > 0) {
+        const skippedInStep = prevWasQuickSkip ? Math.max(1, advancedNormalBy) : Math.max(0, advancedNormalBy - 1);
+        recordMacroAndBacktest(roomId, newNum, deltaSec, advancedNormalBy, skippedInStep, false, nowMs);
+      }
       return;
     }
 
@@ -1109,6 +1219,9 @@
       if (tl && tl.events.length >= 2) {
         tl.events[tl.events.length - 2].isOutlier = true;
         saveTimelineStore();
+      }
+      if (advancedNormalBy > 0) {
+        recordMacroAndBacktest(roomId, newNum, deltaSec, advancedNormalBy, Math.max(0, advancedNormalBy - 1), true, nowMs);
       }
       return;
     }
@@ -1219,38 +1332,68 @@
     hist.slots[slotInfo.slotKey] = slotHist;
     historyStats[roomId] = hist;
     saveHistoryStats();
+    // 同步記錄 E2E 宏觀推進與自動回測誤差
+    const skippedInStep = isDirectSkipSinglePatient ? Math.max(0, deltaNum - 1) : 0;
+    recordMacroAndBacktest(roomId, newNum, deltaSec, deltaNum, skippedInStep, false, nowMs);
     scheduleCloudAutoSync();
   }
 
   function getPriorForSlot(hist, slotInfo) {
     if (!hist) {
-      return { normalSec: null, lateProb: DEFAULT_LATE_SLOT_PROB, count: 0, slotCount: 0 };
+      return {
+        normalSec: null,
+        lateProb: DEFAULT_LATE_SLOT_PROB,
+        skipRate: DEFAULT_SKIP_RATE,
+        macroSecPerNum: null,
+        macroSamples: 0,
+        count: 0,
+        slotCount: 0
+      };
     }
 
-    // 3 層平滑退回：星期×診次 (slots) -> 診次 (periods) -> 診間全域 (hist)
     const sHist = hist.slots && hist.slots[slotInfo.slotKey];
     const pHist = hist.periods && hist.periods[slotInfo.period];
     const sCount = sHist ? sHist.totalSamples || 0 : 0;
     const pCount = pHist ? pHist.totalSamples || 0 : 0;
     const gCount = hist.totalSamples || 0;
 
-    // 先取得「診次 vs 全域」的次層基準
+    const blendOpt = (a, b, w) => {
+      if (a == null && b == null) return null;
+      if (a == null) return b;
+      if (b == null) return a;
+      return w * a + (1 - w) * b;
+    };
+
+    // 次層基準：診次 vs 全域
     let periodBaseSec = hist.normalSec || hist.effectiveSecPerNum || null;
     let periodBaseProb = hist.lateInsertProb ?? DEFAULT_LATE_SLOT_PROB;
+    let periodBaseSkip = hist.skipRate ?? DEFAULT_SKIP_RATE;
+    let periodBaseMacro = hist.macroSecPerNum ?? null;
+    let periodBaseMacroSamples = hist.macroSamples || 0;
+
     if (pCount >= 5 && pHist.normalSec) {
       periodBaseSec = pHist.normalSec;
       periodBaseProb = pHist.lateInsertProb ?? DEFAULT_LATE_SLOT_PROB;
+      periodBaseSkip = pHist.skipRate ?? periodBaseSkip;
+      periodBaseMacro = pHist.macroSecPerNum ?? periodBaseMacro;
+      periodBaseMacroSamples = pHist.macroSamples || periodBaseMacroSamples;
     } else if (pCount > 0 && pHist.normalSec && periodBaseSec) {
       const wp = pCount / 5;
       periodBaseSec = wp * pHist.normalSec + (1 - wp) * periodBaseSec;
       periodBaseProb = wp * (pHist.lateInsertProb ?? DEFAULT_LATE_SLOT_PROB) + (1 - wp) * periodBaseProb;
+      periodBaseSkip = blendOpt(pHist.skipRate, periodBaseSkip, wp) ?? DEFAULT_SKIP_RATE;
+      periodBaseMacro = blendOpt(pHist.macroSecPerNum, periodBaseMacro, wp);
+      periodBaseMacroSamples = Math.max(pHist.macroSamples || 0, periodBaseMacroSamples);
     }
 
-    // 再融合「星期×診次」專屬排班模型
+    // 融合星期×診次專屬排班模型
     if (sCount >= 5 && sHist.normalSec) {
       return {
         normalSec: sHist.normalSec,
         lateProb: sHist.lateInsertProb ?? DEFAULT_LATE_SLOT_PROB,
+        skipRate: sHist.skipRate ?? periodBaseSkip,
+        macroSecPerNum: sHist.macroSecPerNum ?? periodBaseMacro,
+        macroSamples: sHist.macroSamples || periodBaseMacroSamples,
         count: sCount,
         slotCount: sCount
       };
@@ -1260,6 +1403,9 @@
       return {
         normalSec: ws * sHist.normalSec + (1 - ws) * periodBaseSec,
         lateProb: ws * (sHist.lateInsertProb ?? DEFAULT_LATE_SLOT_PROB) + (1 - ws) * periodBaseProb,
+        skipRate: blendOpt(sHist.skipRate, periodBaseSkip, ws) ?? DEFAULT_SKIP_RATE,
+        macroSecPerNum: blendOpt(sHist.macroSecPerNum, periodBaseMacro, ws),
+        macroSamples: Math.max(sHist.macroSamples || 0, periodBaseMacroSamples),
         count: Math.max(sCount, pCount, gCount),
         slotCount: sCount
       };
@@ -1267,6 +1413,9 @@
     return {
       normalSec: periodBaseSec,
       lateProb: periodBaseProb,
+      skipRate: periodBaseSkip,
+      macroSecPerNum: periodBaseMacro,
+      macroSamples: periodBaseMacroSamples,
       count: Math.max(pCount, gCount),
       slotCount: sCount
     };
@@ -1291,6 +1440,7 @@
       };
     }
 
+    // 1. 軌道 A（微觀結構模型：純單人時間 T + 跳號率 s + 過號插隊率 p）
     const priorWeight = prior.normalSec ? Math.min(Math.max(prior.count - sessCount, 1), 4) : 0;
     const sessWeight = sessCount > 0 ? sessCount * 1.5 : 0;
 
@@ -1313,11 +1463,56 @@
     }
     lateSlotProb = clamp(lateSlotProb, 0.05, 0.95);
 
-    const avgSecPerNum = normalSec * (1 + lateSlotProb * 0.5);
+    // 計算本次 E2E 滑動視窗統計（有效推進號數、E2E 總耗時、跳號率）
+    const validSteps = sess && sess.recentSteps ? sess.recentSteps.filter((st) => !st.isOutlier) : [];
+    const sessMacroAdv = validSteps.reduce((s, st) => s + st.advanced, 0);
+    const sessMacroWall = validSteps.reduce((s, st) => s + st.wallSec, 0);
+    const sessMacroSkip = validSteps.reduce((s, st) => s + st.skipped, 0);
+    const sessMacroSec = sessMacroAdv >= 3 && sessMacroWall > 0 ? sessMacroWall / sessMacroAdv : null;
+
+    let skipRate = prior.skipRate ?? DEFAULT_SKIP_RATE;
+    if (sessMacroAdv >= 3) {
+      const sessSkipRate = clamp(sessMacroSkip / sessMacroAdv, 0, 0.5);
+      const wSkipSess = Math.min(sessMacroAdv, 15);
+      skipRate = (4 * skipRate + wSkipSess * sessSkipRate) / (4 + wSkipSess);
+    }
+    skipRate = clamp(skipRate, 0, 0.5);
+
+    // 人數守恆微觀均速：每前進 1 號預期實際看診人數 = (1 - s) + 0.5 * p
+    const microSecPerNum = normalSec * Math.max(0.45, 1 - skipRate + lateSlotProb * 0.5);
+
+    // 2. 軌道 B（E2E 宏觀實測均速：天然包含跳號、口頭過號插隊與所有現場變數）
+    let macroSecPerNum = null;
+    if (sessMacroSec !== null && prior.macroSecPerNum !== null) {
+      const wP = Math.min(prior.macroSamples || 1, 4);
+      const wS = Math.min(sessMacroAdv, 15);
+      macroSecPerNum = (wP * prior.macroSecPerNum + wS * sessMacroSec) / (wP + wS);
+    } else if (sessMacroSec !== null) {
+      macroSecPerNum = sessMacroSec;
+    } else if (prior.macroSecPerNum !== null) {
+      macroSecPerNum = prior.macroSecPerNum;
+    }
+
+    // 3. 雙軌動態融合：推進號數越多，E2E 宏觀實測權重越高（0.45 -> 0.75）
+    let avgSecPerNum = microSecPerNum;
+    if (macroSecPerNum !== null) {
+      const wMacro = sessMacroAdv >= 10 ? 0.75 : sessMacroAdv >= 5 ? 0.6 : 0.45;
+      avgSecPerNum = wMacro * macroSecPerNum + (1 - wMacro) * microSecPerNum;
+    }
+
+    // 4. 自動回測誤差（MAE，單位：分鐘）
+    let maeMin = null;
+    if (sess && sess.predictionErrors && sess.predictionErrors.length > 0) {
+      const avgErrSec =
+        sess.predictionErrors.reduce((a, b) => a + b, 0) / sess.predictionErrors.length;
+      maeMin = avgErrSec / 60;
+    }
 
     let paceDeltaPct = null;
-    if (sessCount >= 2 && prior.normalSec && prior.count >= 3) {
-      paceDeltaPct = Math.round(((sess.ewmaNormalSec - prior.normalSec) / prior.normalSec) * 100);
+    const compareNow = sessMacroSec || (sessCount >= 2 ? sess.ewmaNormalSec : null);
+    const compareRef = prior.macroSecPerNum || prior.normalSec;
+    if (compareNow && compareRef && prior.count >= 3) {
+      paceDeltaPct = Math.round(((compareNow - compareRef) / compareRef) * 100);
     }
 
     return {
@@ -1328,10 +1523,15 @@
       sessCount,
       histCount,
       normalSec,
+      microSecPerNum,
+      macroSecPerNum,
       avgSecPerNum,
       avgMinPerNum: avgSecPerNum / 60,
+      skipRate,
+      skipRatePct: Math.round(skipRate * 100),
       lateSlotProb,
       lateSlotProbPct: Math.round(lateSlotProb * 100),
+      maeMin,
       paceDeltaPct
     };
   }
@@ -1352,18 +1552,21 @@
     const pace = getRoomPaceSummary(roomId);
     if (!pace.ready) return pace;
 
-    const expectedLatePatients = (remainingNums / 2) * pace.lateSlotProb;
     const maxLateSlots = Math.ceil(remainingNums / 2);
+    const expectedSec = remainingNums * pace.avgSecPerNum;
+    // 樂觀下限：考量跳號率、無額外過號插隊
+    const rawMinSec = remainingNums * pace.normalSec * Math.max(0.5, 1 - pace.skipRate);
+    // 保守上限：假設最多插滿 ceil(R/2) 位過號
+    const rawMaxSec =
+      (remainingNums * Math.max(0.6, 1 - pace.skipRate * 0.5) + maxLateSlots) * pace.normalSec;
 
-    const minSec = remainingNums * pace.normalSec;
-    const expectedSec = (remainingNums + expectedLatePatients) * pace.normalSec;
-    const maxSec = (remainingNums + maxLateSlots) * pace.normalSec;
+    const minSec = Math.min(expectedSec, rawMinSec);
+    const maxSec = Math.max(expectedSec, rawMaxSec);
     const nowMs = Date.now();
 
     return {
       ...pace,
       maxLateSlots,
-      expectedLatePatients,
       minSec,
       expectedSec,
       maxSec,
@@ -2073,8 +2276,17 @@
 
     if (summaryEl) {
       const deltaBadge = !isClosed && pace.ready ? formatPaceDeltaBadge(pace.paceDeltaPct) : '';
+      const e2ePart =
+        pace.ready && pace.macroSecPerNum
+          ? `｜E2E ${(pace.macroSecPerNum / 60).toFixed(1)}分`
+          : '';
+      const skipPart = pace.ready ? `｜跳號 ${pace.skipRatePct}%` : '';
+      const errPart =
+        pace.ready && pace.maeMin !== null
+          ? `｜回測誤差 ±${pace.maeMin.toFixed(1)}分`
+          : '';
       const avgText = pace.ready
-        ? `平均 <strong>${pace.avgMinPerNum.toFixed(1)} 分/號</strong>（${pace.slotLabel} ${pace.slotHistCount} 筆｜總歷史 ${pace.histCount} 筆） ${deltaBadge}`
+        ? `平均 <strong>${pace.avgMinPerNum.toFixed(1)} 分/號</strong>（${pace.slotLabel} ${pace.slotHistCount} 筆${e2ePart}${skipPart}${errPart}） ${deltaBadge}`
         : `平均看診時間：<strong>累計跳號中</strong>（${pace.slotLabel}）`;
 
       let targetText = '';
@@ -3327,7 +3539,7 @@
         <div class="mpvr-header" id="mpvr-header">
           <div class="mpvr-title-wrap">
             <span class="mpvr-dot" id="mpvr-dot"></span>
-            <span>🔊 看診語音報號助手 v1.8</span>
+            <span>🔊 看診語音報號助手 v1.9</span>
           </div>
           <button type="button" class="mpvr-toggle-collapse" id="mpvr-collapse-btn">
             ${config.collapsed ? '展開' : '收合'}
