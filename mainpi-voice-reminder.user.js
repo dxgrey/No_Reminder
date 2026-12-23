@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Mainpi 看診進度語音報號助手
 // @namespace    https://github.com/dxgrey/No_Reminder
-// @version      1.7.2
-// @description  在 mainpi.com 看診進度頁選擇監控診間、中文自然語音報號、靜音原網頁叮咚聲；提供防重疊可縮放拖曳的動態看診時間軸、全自動星期×診次排班模型、邊界防護與 GitHub Gist 雲端同步
+// @version      1.8.0
+// @description  在 mainpi.com 看診進度頁選擇監控診間、中文自然語音報號、靜音原網頁叮咚聲；提供防重疊可縮放拖曳的動態看診時間軸、預測後續號碼可視化、全自動排班模型與 GitHub Gist 雲端同步
 // @author       dxgrey
 // @match        https://www.mainpi.com/query*
 // @downloadURL  https://raw.githubusercontent.com/dxgrey/No_Reminder/main/mainpi-voice-reminder.user.js
@@ -76,6 +76,7 @@
     chartCollapsed: false,
     chartOrientation: 'horizontal',
     chartZoom: 1.0,
+    showFutureNumbers: true,
     chartRoomId: '',
     cloudSectionOpen: false,
     rooms: {}
@@ -1159,9 +1160,15 @@
     const deltaNum = advancedNormalBy;
     if (deltaNum <= 0 || deltaNum > MAX_VALID_JUMP) return;
 
-    const secPerNum = deltaSec / deltaNum;
-    const effectiveBase = baseRef || secPerNum;
+    const effectiveBase = baseRef || deltaSec;
+    // 修正直接跳號（例如 34 -> 36，中間 35 號無人直接跳過）：
+    // 若 deltaSec 落在單人合理耗時內（< 基準 × 1.65，或無基準時 < 5 分鐘），代表這段時間只看了 1 人，
+    // 不可將單人耗時除以 deltaNum 而人為拉低均速！
+    const isDirectSkipSinglePatient =
+      deltaNum > 1 &&
+      (baseRef ? deltaSec < baseRef * LATE_INSERT_RATIO_MIN : deltaSec < 300);
 
+    const secPerNum = isDirectSkipSinglePatient ? deltaSec : deltaSec / deltaNum;
     let inferredNormalSec = secPerNum;
     let isLikelyLateInsert = false;
     let lateSignal = null;
@@ -1748,6 +1755,9 @@
               <button type="button" class="mpvr-chart-btn" id="mpvr-zoom-reset-btn">${Math.round(config.chartZoom * 100)}%</button>
               <button type="button" class="mpvr-chart-btn" id="mpvr-zoom-in-btn">+</button>
             </div>
+            <button type="button" class="mpvr-chart-btn ${config.showFutureNumbers ? 'mpvr-toggle-on' : ''}" id="mpvr-future-toggle-btn" title="切換是否於時間軸顯示預估後續號碼位置">
+              🔮 預測號:${config.showFutureNumbers ? '開' : '關'}
+            </button>
             <button type="button" class="mpvr-chart-btn" id="mpvr-orient-btn" title="切換時間橫軸 / 時間縱軸">
               ${config.chartOrientation === 'horizontal' ? '↔ 橫式' : '↕ 直式'}
             </button>
@@ -1784,6 +1794,7 @@
             <span><i class="mpvr-lg-dot skip"></i>瞬間過號</span>
             <span><i class="mpvr-lg-dot late"></i>過號回診</span>
             <span><i class="mpvr-lg-dot active"></i>進行中</span>
+            <span><i class="mpvr-lg-dot future"></i>預測後續</span>
             <span><i class="mpvr-lg-dot target"></i>預估到號</span>
             <span style="margin-left:auto;color:#94a3b8;">可拖曳 / Ctrl+滾輪縮放</span>
           </div>
@@ -1907,6 +1918,15 @@
     });
     document.getElementById('mpvr-zoom-in-btn').addEventListener('click', () => {
       setChartZoom(config.chartZoom + 0.2);
+    });
+
+    const futureToggleBtn = document.getElementById('mpvr-future-toggle-btn');
+    futureToggleBtn.addEventListener('click', () => {
+      config.showFutureNumbers = !config.showFutureNumbers;
+      futureToggleBtn.textContent = `🔮 預測號:${config.showFutureNumbers ? '開' : '關'}`;
+      futureToggleBtn.classList.toggle('mpvr-toggle-on', config.showFutureNumbers);
+      saveConfig();
+      renderTimelineChart();
     });
 
     document.getElementById('mpvr-orient-btn').addEventListener('click', () => {
@@ -2095,11 +2115,16 @@
     const hasActiveTarget = Boolean(!isClosed && myNum !== null && baseNum !== null && myNum > baseNum);
     // 若已休診，時間軸終點停在最後結算時刻，不再繼續往右拉長
     const effectiveNowMs = isClosed ? tl.updatedAt || events[events.length - 1].ts : nowMs;
+    const lastEvtTs = events[events.length - 1].ts;
+    const upcomingPreds =
+      config.showFutureNumbers && !isClosed && pace.ready && baseNum !== null
+        ? buildUpcomingPredictions(baseNum, lastEvtTs, effectiveNowMs, myNum, pace, pred)
+        : [];
 
     if (config.chartOrientation === 'horizontal') {
-      renderHorizontalSvg(svg, wrapW, wrapH, events, effectiveNowMs, myNum, leadCount, pred, hasActiveTarget, isClosed);
+      renderHorizontalSvg(svg, wrapW, wrapH, events, effectiveNowMs, myNum, leadCount, pred, hasActiveTarget, isClosed, upcomingPreds);
     } else {
-      renderVerticalSvg(svg, wrapW, wrapH, events, effectiveNowMs, myNum, leadCount, pred, hasActiveTarget, isClosed);
+      renderVerticalSvg(svg, wrapW, wrapH, events, effectiveNowMs, myNum, leadCount, pred, hasActiveTarget, isClosed, upcomingPreds);
     }
 
     bindSvgTooltips(svg);
@@ -2112,18 +2137,76 @@
     }
   }
 
-  function buildTimelineScale({ visibleSpan, padStart, padEnd, firstTs, nowMs, eventCount, pred, hasActiveTarget, pxPerEvent }) {
+  function buildUpcomingPredictions(baseNum, lastEvtTs, nowMs, myNum, pace, pred) {
+    if (!pace || !pace.ready || !pace.avgSecPerNum) return [];
+    const avgMs = pace.avgSecPerNum * 1000;
+    // 以目前這一號已開始的時間推算下一號（若已超過平均時間則至少在 15 秒後）
+    const firstNextTs = Math.max(nowMs + 15000, lastEvtTs + avgMs);
+    const items = [];
+
+    if (myNum !== null && myNum > baseNum && pred && pred.ready) {
+      const rem = myNum - baseNum;
+      if (rem <= 1) return [];
+      const maxCount = 6;
+      const offsets = [];
+      if (rem - 1 <= maxCount) {
+        for (let k = 1; k < rem; k++) offsets.push(k);
+      } else {
+        // 永遠保留下一號 (+1)，其餘均勻抽樣到目標號前
+        offsets.push(1);
+        for (let i = 1; i < maxCount; i++) {
+          const k = Math.round(1 + ((rem - 2) * i) / (maxCount - 1));
+          if (k > 1 && k < rem && !offsets.includes(k)) offsets.push(k);
+        }
+      }
+      const totalFutureMs = Math.max(30000, pred.etaTs - nowMs);
+      for (const k of offsets) {
+        const ts = k === 1
+          ? Math.min(pred.etaTs - 10000, firstNextTs)
+          : nowMs + (totalFutureMs * k) / rem;
+        if (ts > nowMs && ts < pred.etaTs) {
+          items.push({
+            num: baseNum + k,
+            ts,
+            minFromNow: Math.max(1, Math.round((ts - nowMs) / 60000))
+          });
+        }
+      }
+      return items;
+    }
+
+    // 未填目標號碼（或目標已過）時，預設預估接下來 5 號，方便直接對照驗證均速是否準確
+    const previewCount = 5;
+    for (let k = 1; k <= previewCount; k++) {
+      const ts = firstNextTs + (k - 1) * avgMs;
+      items.push({
+        num: baseNum + k,
+        ts,
+        minFromNow: Math.max(1, Math.round((ts - nowMs) / 60000))
+      });
+    }
+    return items;
+  }
+
+  function buildTimelineScale({ visibleSpan, padStart, padEnd, firstTs, nowMs, eventCount, pred, hasActiveTarget, upcomingPreds, pxPerEvent }) {
     const zoom = clamp(Number(config.chartZoom) || 1.0, 0.4, 3.0);
     const usableVisible = Math.max(150, visibleSpan - padStart - padEnd);
-    const hasFuture = Boolean(hasActiveTarget && pred && pred.ready && pred.maxTs > nowMs);
+    const hasTargetFuture = Boolean(hasActiveTarget && pred && pred.ready && pred.maxTs > nowMs);
+    const lastUpcomingTs =
+      upcomingPreds && upcomingPreds.length ? upcomingPreds[upcomingPreds.length - 1].ts : 0;
+    const futureEndTs = Math.max(
+      hasTargetFuture ? pred.maxTs : 0,
+      lastUpcomingTs > nowMs ? lastUpcomingTs : 0
+    );
+    const hasFuture = futureEndTs > nowMs;
 
     const rawHistMs = Math.max(60 * 1000, nowMs - firstTs);
     const histPadStartMs = Math.max(15 * 1000, rawHistMs * 0.06);
     const domainStart = firstTs - histPadStartMs;
     const histSpanMs = Math.max(60 * 1000, nowMs - domainStart);
 
-    const maxFutureBudget = hasFuture ? Math.min(Math.floor(usableVisible * 0.38), 220) : 0;
-    const minFuturePx = hasFuture ? Math.min(110, maxFutureBudget) : 0;
+    const maxFutureBudget = hasFuture ? Math.min(Math.floor(usableVisible * 0.4), 240) : 0;
+    const minFuturePx = hasFuture ? Math.min(125, maxFutureBudget) : 0;
 
     const minHistPx = Math.max(110, usableVisible - (hasFuture ? maxFutureBudget : 0));
     const desiredHistPx = Math.max(minHistPx * Math.min(zoom, 1.0), eventCount * pxPerEvent * zoom);
@@ -2134,7 +2217,7 @@
     let futureSpanMs = 0;
 
     if (hasFuture) {
-      futureSpanMs = Math.max(1000, pred.maxTs - nowMs);
+      futureSpanMs = Math.max(1000, futureEndTs - nowMs);
       const linearFuturePx = futureSpanMs * histPxPerMs;
       if (linearFuturePx > maxFutureBudget) {
         futurePx = maxFutureBudget;
@@ -2163,6 +2246,7 @@
       futurePx,
       futureCompressed,
       hasFuture,
+      hasTargetFuture,
       totalCanvasSpan,
       posOf
     };
@@ -2192,7 +2276,7 @@
     );
   }
 
-  function renderHorizontalSvg(svg, w, h, events, nowMs, myNum, leadCount, pred, hasActiveTarget, isClosed) {
+  function renderHorizontalSvg(svg, w, h, events, nowMs, myNum, leadCount, pred, hasActiveTarget, isClosed, upcomingPreds = []) {
     const padL = 32;
     const padR = 44;
     const padT = 80;
@@ -2207,6 +2291,7 @@
       eventCount: events.length,
       pred,
       hasActiveTarget,
+      upcomingPreds,
       pxPerEvent: 54
     });
 
@@ -2234,7 +2319,7 @@
       `<line x1="${padL}" y1="${axisY}" x2="${chartW - padR + 12}" y2="${axisY}" stroke="#cbd5e1" stroke-width="2" />`
     );
 
-    if (scale.hasFuture && myNum !== null) {
+    if (scale.hasTargetFuture && myNum !== null) {
       const minX = xOf(pred.minTs);
       const maxX = xOf(pred.maxTs);
       const etaX = xOf(pred.etaTs);
@@ -2279,6 +2364,44 @@
       parts.push(
         `<text x="${etaX}" y="${chartH - padB + 20}" text-anchor="middle" fill="#059669" font-size="10.5" font-weight="600">${pred.etaTimeStr}</text>`
       );
+    }
+
+    // 預估後續號碼位置可視化（橫式）
+    if (upcomingPreds.length > 0) {
+      const lastUpX = xOf(upcomingPreds[upcomingPreds.length - 1].ts);
+      if (!scale.hasTargetFuture) {
+        parts.push(
+          `<line x1="${nowX}" y1="${axisY}" x2="${lastUpX}" y2="${axisY}" stroke="#0284c7" stroke-width="2" stroke-dasharray="4,4" />`
+        );
+      }
+      const upTiers = [15, 31, 47];
+      const upTierRight = upTiers.map(() => -Infinity);
+      upcomingPreds.forEach((up, idx) => {
+        const ux = xOf(up.ts);
+        const label = `#${up.num}`;
+        const halfW = label.length * 4 + 4;
+        let t = 0;
+        for (let i = 0; i < upTiers.length; i++) {
+          if (ux - halfW > upTierRight[i] + 5) {
+            t = i;
+            break;
+          }
+          t = (idx % upTiers.length);
+        }
+        upTierRight[t] = ux + halfW;
+        const uy = axisY - upTiers[t];
+        const upTip = escapeHtmlAttr(
+          `<strong>🔮 預測 #${up.num}</strong><br/>預估叫號：${formatTimeHM(up.ts)}（約 ${up.minFromNow} 分後）`
+        );
+        parts.push(
+          `<g class="mpvr-marker" data-tip="${upTip}"><circle cx="${ux}" cy="${axisY}" r="5" fill="#ffffff" stroke="#0284c7" stroke-width="1.8" stroke-dasharray="2.5,1.5" /><text x="${ux}" y="${uy}" text-anchor="middle" fill="#0369a1" font-size="10.5" font-weight="600">${label}</text></g>`
+        );
+        if (!scale.hasTargetFuture && (idx === 0 || idx === upcomingPreds.length - 1)) {
+          parts.push(
+            `<text x="${ux}" y="${chartH - padB + 20}" text-anchor="middle" fill="#0369a1" font-size="10">${formatTimeHM(up.ts)}</text>`
+          );
+        }
+      });
     }
 
     for (let i = 0; i < events.length; i++) {
@@ -2384,7 +2507,7 @@
     svg.innerHTML = parts.join('');
   }
 
-  function renderVerticalSvg(svg, w, h, events, nowMs, myNum, leadCount, pred, hasActiveTarget, isClosed) {
+  function renderVerticalSvg(svg, w, h, events, nowMs, myNum, leadCount, pred, hasActiveTarget, isClosed, upcomingPreds = []) {
     const padT = 26;
     const padB = 34;
     const axisX = 66;
@@ -2399,6 +2522,7 @@
       eventCount: events.length,
       pred,
       hasActiveTarget,
+      upcomingPreds,
       pxPerEvent: 34
     });
 
@@ -2424,7 +2548,7 @@
     );
 
     let maxPredictedLabelY = nowY;
-    if (scale.hasFuture && myNum !== null) {
+    if (scale.hasTargetFuture && myNum !== null) {
       const minY = yOf(pred.minTs);
       const maxY = yOf(pred.maxTs);
       const etaY = yOf(pred.etaTs);
@@ -2470,6 +2594,33 @@
       parts.push(
         `<text x="${axisX - 12}" y="${etaY + 4}" text-anchor="end" fill="#059669" font-size="10.5" font-weight="600">${pred.etaTimeStr}</text>`
       );
+    }
+
+    // 預估後續號碼位置可視化（直式）
+    if (upcomingPreds.length > 0) {
+      const lastUpY = yOf(upcomingPreds[upcomingPreds.length - 1].ts);
+      if (!scale.hasTargetFuture) {
+        parts.push(
+          `<line x1="${axisX}" y1="${nowY}" x2="${axisX}" y2="${lastUpY}" stroke="#0284c7" stroke-width="2" stroke-dasharray="4,4" />`
+        );
+      }
+      let lastUpLabelY = nowY + 10;
+      upcomingPreds.forEach((up) => {
+        const uy = yOf(up.ts);
+        let labelY = Math.max(uy, lastUpLabelY + 15);
+        // 若接近目標號碼 Y 座標就稍微避開
+        if (scale.hasTargetFuture && Math.abs(labelY - yOf(pred.etaTs)) < 15) {
+          labelY = yOf(pred.etaTs) - 16;
+        }
+        lastUpLabelY = labelY;
+        maxPredictedLabelY = Math.max(maxPredictedLabelY, labelY + 10);
+        const upTip = escapeHtmlAttr(
+          `<strong>🔮 預測 #${up.num}</strong><br/>預估叫號：${formatTimeHM(up.ts)}（約 ${up.minFromNow} 分後）`
+        );
+        parts.push(
+          `<g class="mpvr-marker" data-tip="${upTip}"><circle cx="${axisX}" cy="${uy}" r="5" fill="#ffffff" stroke="#0284c7" stroke-width="1.8" stroke-dasharray="2.5,1.5" /><text x="${axisX + 18}" y="${labelY + 4}" fill="#0369a1" font-size="10.5" font-weight="600">🔮 #${up.num} (${formatTimeHM(up.ts)})</text></g>`
+        );
+      });
     }
 
     for (let i = 0; i < events.length; i++) {
@@ -2854,6 +3005,14 @@
       .mpvr-follow-btn:hover {
         background: #059669 !important;
       }
+      .mpvr-toggle-on {
+        background: #0284c7 !important;
+        color: #ffffff !important;
+        font-weight: 600;
+      }
+      .mpvr-toggle-on:hover {
+        background: #0369a1 !important;
+      }
       .mpvr-chart-svg {
         display: block;
       }
@@ -2880,6 +3039,7 @@
       .mpvr-lg-dot.skip { background: #94a3b8; }
       .mpvr-lg-dot.late { background: #f59e0b; border-radius: 2px; transform: rotate(45deg); }
       .mpvr-lg-dot.active { background: #ef4444; }
+      .mpvr-lg-dot.future { background: #ffffff; border: 1.8px dashed #0284c7; }
       .mpvr-lg-dot.target { background: #10b981; }
 
       /* Right Panel Controls */
@@ -3167,7 +3327,7 @@
         <div class="mpvr-header" id="mpvr-header">
           <div class="mpvr-title-wrap">
             <span class="mpvr-dot" id="mpvr-dot"></span>
-            <span>🔊 看診語音報號助手 v1.7</span>
+            <span>🔊 看診語音報號助手 v1.8</span>
           </div>
           <button type="button" class="mpvr-toggle-collapse" id="mpvr-collapse-btn">
             ${config.collapsed ? '展開' : '收合'}
