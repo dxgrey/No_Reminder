@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Mainpi 看診進度語音報號助手
 // @namespace    https://github.com/dxgrey/No_Reminder
-// @version      2.0.0
-// @description  在 mainpi.com 看診進度頁選擇監控診間、中文自然語音報號、靜音原網頁叮咚聲；採 E2E 宏觀實測＋人數守恆微觀結構＋過號佇列耦合預測模型、通勤出發倒數、PiP 置頂懸浮窗、分頁徽章、桌面通知、歷史熱力圖分析與 GitHub Gist 雲端同步
+// @version      3.0.0
+// @description  在 mainpi.com 看診進度頁提供專注候診模式＋深色主題、紅綠燈行動卡、即時讀秒心跳環、里程碑智慧語音與中文人聲選擇、家庭暱稱播報、網頁靜默斷線自癒、雙軌過號佇列預測模型、通勤出發倒數、PiP 懸浮窗、歷史熱力圖與 GitHub Gist 雲端同步
 // @author       dxgrey
 // @match        https://www.mainpi.com/query*
 // @downloadURL  https://raw.githubusercontent.com/dxgrey/No_Reminder/main/mainpi-voice-reminder.user.js
@@ -86,9 +86,13 @@
     rate: 1.0,
     volume: 1.0,
     repeat: 1,
+    voiceName: '',
     mutePageAudio: true,
     desktopNotify: true,
     chimeBeforeSpeech: true,
+    autoReloadOnFreeze: true,
+    zenMode: false,
+    darkMode: false,
     collapsed: false,
     chartCollapsed: false,
     chartOrientation: 'horizontal',
@@ -131,6 +135,15 @@
   let originalDocTitle = document.title || 'Mainpi';
   let lastFaviconKey = '';
   let leaveAlertedKeys = new Set();
+  let milestoneAlertedKeys = new Set();
+  let lastEtaSnapshot = {};
+  let lastEtaReason = {};
+  let targetWatchStart = {};
+  let completedSummaryShown = new Set();
+  let heartbeatTimer = null;
+  let lastFreezeProbeTs = 0;
+  let freezeProbeInFlight = false;
+  let freezeProbeStatus = '';
   let chimeAudioCtx = null;
   let applyDomAudioMute = () => {};
   let lastPollTickTs = Date.now();
@@ -1861,23 +1874,45 @@
     }
   }
 
+  function getChineseVoices() {
+    refreshVoices();
+    const zh = cachedVoices.filter((v) => /^zh/i.test(v.lang));
+    const score = (v) => {
+      let s = 0;
+      if (/^zh[-_]tw/i.test(v.lang)) s += 100;
+      else if (/^zh[-_]hk/i.test(v.lang)) s += 50;
+      if (/natural|online|google|hsiaochen|yunjhe|meijia/i.test(v.name)) s += 30;
+      return s;
+    };
+    return [...zh].sort((a, b) => score(b) - score(a));
+  }
+
   function pickChineseVoice() {
     refreshVoices();
     if (!cachedVoices.length) return null;
 
-    const priorities = [
-      (v) => v.lang === 'zh-TW' && /google|hsiaochen|yunjhe|meijia/i.test(v.name),
-      (v) => v.lang === 'zh-TW',
-      (v) => /^zh[-_]tw/i.test(v.lang),
-      (v) => /^zh[-_]hk/i.test(v.lang),
-      (v) => /^zh/i.test(v.lang)
-    ];
-
-    for (const matcher of priorities) {
-      const found = cachedVoices.find(matcher);
-      if (found) return found;
+    if (config.voiceName) {
+      const exact = cachedVoices.find((v) => v.name === config.voiceName);
+      if (exact) return exact;
     }
-    return null;
+
+    const sorted = getChineseVoices();
+    return sorted[0] || null;
+  }
+
+  function populateVoiceSelector() {
+    const sel = document.getElementById('mpvr-voice-select');
+    if (!sel) return;
+    const voices = getChineseVoices();
+    const current = config.voiceName || '';
+    sel.innerHTML = `<option value="">自動最佳中文語音</option>`;
+    for (const v of voices) {
+      const opt = document.createElement('option');
+      opt.value = v.name;
+      opt.textContent = `${v.name} (${v.lang})`;
+      if (v.name === current) opt.selected = true;
+      sel.appendChild(opt);
+    }
   }
 
   // ---------- Gentle Pre-Speech Chime & Desktop Notifications ----------
@@ -2060,8 +2095,11 @@
       if (!config.rooms[id]) {
         config.rooms[id] = {
           selected: idx === 0,
-          myNumber: ''
+          myNumber: '',
+          patientName: ''
         };
+      } else if (config.rooms[id].patientName === undefined) {
+        config.rooms[id].patientName = '';
       }
 
       // 先確保時間軸已載入，再讓 sessionStats 繼承時間軸裡的絕對叫號時間戳
@@ -2094,12 +2132,19 @@
     return Number.isFinite(parsed) ? Math.max(0, parsed) : 6;
   }
 
+  function getRoomPatientLabel(roomId) {
+    const raw = (config.rooms[roomId] && config.rooms[roomId].patientName) || '';
+    return raw.trim();
+  }
+
   function evaluateRoomChange(room, newNum) {
     const roomCfg = config.rooms[room.id];
     if (!roomCfg || !roomCfg.selected) return;
     if (!monitoringActive) return;
 
     const myNum = parseCallNumber(roomCfg.myNumber);
+    const patient = getRoomPatientLabel(room.id);
+    const patientPrefix = patient ? `${patient}，` : '';
     const leadCount = getLeadCount();
     const spokenNum = numberToChinese(newNum);
 
@@ -2110,23 +2155,56 @@
 
     if (myNum !== null) {
       const diff = myNum - newNum;
-      if (diff >= 0 && diff <= leadCount) {
-        speechMsg = `${room.speechName}，${spokenNum}號，請到診所報到`;
-        logMsg = `${room.speechName} ${newNum}號，請到診所報到`;
-        notifyTitle = diff === 0 ? `🔔 已到號！${room.speechName} #${newNum}` : `🔔 即將到號（剩 ${diff} 號）`;
-        level = diff === 0 ? 'urgent' : 'alert';
+      const pred = diff > 0 ? predictWaitTime(room.id, diff) : null;
+      const etaSpeech =
+        pred && pred.ready ? `，預估約${numberToChinese(pred.expectedMin)}分鐘` : '';
+      const etaLog = pred && pred.ready ? `（約 ${pred.expectedMin} 分）` : '';
+
+      if (diff === 0) {
+        speechMsg = `${room.speechName}，${spokenNum}號，${patientPrefix}已到號，請立即報到`;
+        logMsg = `${room.speechName} ${newNum}號，${patient ? `${patient} ` : ''}已到號，請立即報到！`;
+        notifyTitle = `🔔 已到號！${room.speechName} #${newNum}${patient ? `（${patient}）` : ''}`;
+        level = 'urgent';
+      } else if (diff > 0 && diff <= leadCount) {
+        speechMsg = `${room.speechName}，${spokenNum}號，${patientPrefix}還有${numberToChinese(diff)}號${etaSpeech}，請到診所報到`;
+        logMsg = `${room.speechName} ${newNum}號，${patient ? `${patient} ` : ''}剩 ${diff} 號${etaLog}，請到診所報到`;
+        notifyTitle = `🔔 即將到號（剩 ${diff} 號${patient ? ` · ${patient}` : ''}）`;
+        level = 'alert';
       } else if (diff < 0 && diff >= -2) {
         if (config.mode === 'all' || diff === -1) {
-          speechMsg = `${room.speechName}，${spokenNum}號，已過號`;
-          logMsg = `${room.speechName} ${newNum}號，已過號`;
-          notifyTitle = `⚠️ 已過號！${room.speechName} #${newNum}`;
+          speechMsg = `${room.speechName}，${spokenNum}號，${patientPrefix}已過號`;
+          logMsg = `${room.speechName} ${newNum}號，${patient ? `${patient} ` : ''}已過號`;
+          notifyTitle = `⚠️ 已過號！${room.speechName} #${newNum}${patient ? `（${patient}）` : ''}`;
           level = 'warn';
+        }
+      } else if (config.mode === 'milestone') {
+        let hitMilestone = false;
+        let milestoneLabel = '';
+        if (pred && pred.ready) {
+          for (const mMin of [30, 15, 10]) {
+            const mKey = `${room.id}_${myNum}_m${mMin}`;
+            if (pred.expectedMin <= mMin && !milestoneAlertedKeys.has(mKey)) {
+              milestoneAlertedKeys.add(mKey);
+              hitMilestone = true;
+              milestoneLabel = `預估剩約${numberToChinese(pred.expectedMin)}分鐘`;
+              break;
+            }
+          }
+        }
+        if (!hitMilestone && newNum % 5 === 0) {
+          hitMilestone = true;
+          milestoneLabel = `還有${numberToChinese(diff)}號${etaSpeech}`;
+        }
+        if (hitMilestone) {
+          speechMsg = `${room.speechName}，${spokenNum}號，${patientPrefix}${milestoneLabel}`;
+          logMsg = `📍 里程碑：${room.speechName} #${newNum}（${patient ? `${patient} ` : ''}剩 ${diff} 號${etaLog}）`;
+          level = 'info';
         }
       } else if (config.mode === 'all') {
         speechMsg = `${room.speechName}，${spokenNum}號`;
         logMsg = `${room.speechName} ${newNum}號`;
       }
-    } else if (config.mode === 'all') {
+    } else if (config.mode === 'all' || (config.mode === 'milestone' && newNum % 5 === 0)) {
       speechMsg = `${room.speechName}，${spokenNum}號`;
       logMsg = `${room.speechName} ${newNum}號`;
     }
@@ -2162,15 +2240,371 @@
       const alertKey = `${room.id}_${myNum}_${commuteMin}`;
       if (pred.leaveInMin <= 0 && !leaveAlertedKeys.has(alertKey)) {
         leaveAlertedKeys.add(alertKey);
-        const msg = `${room.speechName}距離${numberToChinese(myNum)}號預估約${pred.expectedMin}分鐘，現在該出門了`;
-        const logText = `🚶 建議現在出門！${room.speechName} 目前 #${room.lastNum}，預估 ${pred.etaTimeStr} 到 #${myNum}`;
+        const patient = getRoomPatientLabel(room.id);
+        const patientPrefix = patient ? `${patient}，` : '';
+        const msg = `${room.speechName}，${patientPrefix}距離${numberToChinese(myNum)}號預估約${numberToChinese(pred.expectedMin)}分鐘，現在該出門了`;
+        const logText = `🚶 建議現在出門！${room.speechName}${patient ? `（${patient}）` : ''} 目前 #${room.lastNum}，預估 ${pred.etaTimeStr} 到 #${myNum}`;
         addLog(logText, 'urgent');
-        sendDesktopNotification(`🚶 現在該出門了！（${room.speechName}）`, logText);
+        sendDesktopNotification(`🚶 現在該出門了！（${room.speechName}${patient ? ` · ${patient}` : ''}）`, logText);
         if (monitoringActive) {
           speakText(msg, { repeat: 1 });
         }
       }
     }
+  }
+
+  // ---------- v3.0 Experience Helpers: Confidence, Heartbeat, Action State, ETA Reason & Freeze Guard ----------
+  function getPaceConfidence(pace) {
+    if (!pace || !pace.ready) {
+      return { level: 'low', label: '⚪ 初估累積中', detail: '等待更多有效跳號樣本' };
+    }
+    if (
+      (pace.maeMin !== null && pace.maeMin <= 2.5 && pace.sessCount >= 3) ||
+      (pace.slotHistCount >= 10 && pace.sessCount >= 3)
+    ) {
+      const errTxt = pace.maeMin !== null ? ` ±${pace.maeMin.toFixed(1)}分` : '';
+      return { level: 'high', label: `🟢 高信心${errTxt}`, detail: '本診次與歷史樣本充足' };
+    }
+    if (pace.sessCount >= 2 || pace.histCount >= 5) {
+      return { level: 'mid', label: '🟡 中信心', detail: '已結合近期與歷史均速' };
+    }
+    return { level: 'low', label: '⚪ 初估中', detail: '樣本仍少，建議多留緩衝' };
+  }
+
+  function formatMMSS(sec) {
+    const s = Math.max(0, Math.floor(sec));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+  }
+
+  function getCurrentPatientHeartbeat(room) {
+    const tl = timelineStore[room.id];
+    const isClosed = Boolean((tl && tl.isClosed) || room.lastNum === null);
+    if (isClosed) return { active: false, isClosed: true };
+    const lastEvt = tl && Array.isArray(tl.events) && tl.events.length ? tl.events[tl.events.length - 1] : null;
+    if (!lastEvt) return { active: false, isClosed: false };
+
+    const pace = getRoomPaceSummary(room.id);
+    const nowMs = Date.now();
+    const elapsedSec = Math.max(0, (nowMs - lastEvt.ts) / 1000);
+    const startKnown = lastEvt.startKnown !== false && !lastEvt.isInitialSeed;
+    const refSec = pace.ready ? pace.normalSec : 180;
+    const ratio = refSec > 0 ? elapsedSec / refSec : 0;
+
+    let status = 'normal';
+    let statusText = startKnown ? '正常看診中' : '開頁前已開始';
+    if (startKnown && pace.ready) {
+      if (ratio >= LATE_INSERT_RATIO_MIN) {
+        status = 'late-suspect';
+        statusText = '⚡ 疑似口頭插過號中';
+      } else if (ratio >= 1.05) {
+        status = 'slow';
+        statusText = '本號看診較久';
+      }
+    }
+
+    return {
+      active: true,
+      isClosed: false,
+      startKnown,
+      elapsedSec,
+      elapsedStr: formatMMSS(elapsedSec),
+      refSec,
+      refStr: formatMMSS(refSec),
+      pct: Math.min(100, Math.round(ratio * 100)),
+      status,
+      statusText
+    };
+  }
+
+  function computeActionState(room) {
+    const tl = timelineStore[room.id];
+    const isClosed = Boolean((tl && tl.isClosed) || room.lastNum === null);
+    const roomCfg = config.rooms[room.id] || {};
+    const myNum = parseCallNumber(roomCfg.myNumber);
+    const patient = getRoomPatientLabel(room.id);
+    const leadCount = getLeadCount();
+    const baseNum = tl && tl.highWaterMark !== null ? tl.highWaterMark : room.lastNum;
+    const pace = getRoomPaceSummary(room.id);
+
+    if (isClosed) {
+      return {
+        tone: 'closed',
+        badge: '🌙 休診中',
+        headline: tl && tl.autoClosed ? '本診段已推定結束' : '目前尚未開診／已休診',
+        subline: '待開診跳號後自動恢復追蹤'
+      };
+    }
+
+    if (myNum === null || baseNum === null) {
+      return {
+        tone: 'idle',
+        badge: '🧠 靜音學習中',
+        headline: `目前看到 #${room.lastNum}`,
+        subline: pace.ready
+          ? `均速 ${pace.avgMinPerNum.toFixed(1)} 分/號（填入「我的號碼」即啟動出發倒數）`
+          : '等待有效跳號累積均速模型，填入「我的號碼」即可預測到號'
+      };
+    }
+
+    const rem = myNum - baseNum;
+    const who = patient ? `${patient} ` : '';
+    if (rem === 0) {
+      return {
+        tone: 'urgent',
+        badge: '🔴 已到號！',
+        headline: `${who}#${myNum} 請立即進診間報到`,
+        subline: `${room.speechName} 目前正叫 #${room.lastNum}`
+      };
+    }
+    if (rem < 0) {
+      return {
+        tone: 'urgent',
+        badge: '⚠️ 已過號',
+        headline: `${who}#${myNum} 已過 ${Math.abs(rem)} 號`,
+        subline: '請盡快向護理師／櫃檯報到安排過號穿插'
+      };
+    }
+
+    const pred = predictWaitTime(room.id, rem);
+    const etaPart = pred && pred.ready ? `預計 ${pred.etaTimeStr} 到號（約 ${pred.expectedMin} 分）` : '均速學習中';
+
+    if (rem <= 2) {
+      return {
+        tone: 'urgent',
+        badge: '🔴 即將叫號',
+        headline: `${who}只剩 ${rem} 號，請在診間門口等候！`,
+        subline: etaPart
+      };
+    }
+
+    if (pred && pred.ready && pred.leaveInMin !== null) {
+      if (pred.leaveInMin <= 0) {
+        return {
+          tone: 'leave',
+          badge: '🟠 現在出發！',
+          headline: `${who}現在出門剛剛好（${etaPart}）`,
+          subline: `已含通勤＋緩衝 ${pred.commuteMin} 分｜剩 ${rem} 號`
+        };
+      }
+      if (pred.leaveInMin <= 10) {
+        return {
+          tone: 'prep',
+          badge: '🟡 準備出門',
+          headline: `${who}${pred.leaveInMin} 分鐘後出發（建議 ${pred.leaveTimeStr} 出門）`,
+          subline: `先準備健保卡與鑰匙！${etaPart}`
+        };
+      }
+      return {
+        tone: 'calm',
+        badge: '🟢 安心等待',
+        headline: `${who}距離出發還有 ${pred.leaveInMin} 分鐘（${pred.leaveTimeStr} 出門）`,
+        subline: `${etaPart}｜剩 ${rem} 號`
+      };
+    }
+
+    if (rem <= leadCount) {
+      return {
+        tone: 'leave',
+        badge: '🟠 請去報到',
+        headline: `${who}剩 ${rem} 號（已進入提前 ${leadCount} 號範圍）`,
+        subline: etaPart
+      };
+    }
+
+    return {
+      tone: 'calm',
+      badge: '🟢 安心等待',
+      headline: `${who}還差 ${rem} 號 · ${etaPart}`,
+      subline: pred && pred.ready ? `樂觀～保守區間 ${pred.minMin}~${pred.maxMin} 分` : '持續背景學習中'
+    };
+  }
+
+  function updateEtaShiftReason(room, tlInfo) {
+    const roomCfg = config.rooms[room.id] || {};
+    const myNum = parseCallNumber(roomCfg.myNumber);
+    const tl = timelineStore[room.id];
+    const baseNum = tl && tl.highWaterMark !== null ? tl.highWaterMark : room.lastNum;
+    if (myNum === null || baseNum === null || myNum <= baseNum) return;
+
+    const rem = myNum - baseNum;
+    const pred = predictWaitTime(room.id, rem);
+    if (!pred || !pred.ready) return;
+
+    const prev = lastEtaSnapshot[room.id];
+    const nowMs = Date.now();
+    if (prev && prev.myNum === myNum && prev.etaTs) {
+      const deltaMin = Math.round((pred.etaTs - prev.etaTs) / 60000);
+      if (Math.abs(deltaMin) >= 2) {
+        let reason = '';
+        if (tlInfo && (tlInfo.prevWasQuickSkip || tlInfo.advancedNormalBy > 1)) {
+          reason = '剛剛跳過無人號碼';
+        } else if (tlInfo && tlInfo.isLateReturn) {
+          reason = '過號回診插隊';
+        } else if (
+          tlInfo &&
+          typeof tlInfo.actualDurationSec === 'number' &&
+          pred.normalSec &&
+          tlInfo.actualDurationSec > pred.normalSec * 1.35
+        ) {
+          reason = `前號看診 ${formatDurationShort(tlInfo.actualDurationSec)} 較久`;
+        } else if (
+          tlInfo &&
+          typeof tlInfo.actualDurationSec === 'number' &&
+          pred.normalSec &&
+          tlInfo.actualDurationSec < pred.normalSec * 0.72
+        ) {
+          reason = `前號僅 ${formatDurationShort(tlInfo.actualDurationSec)} 較快`;
+        } else {
+          reason = deltaMin > 0 ? '近期節奏略放慢' : '近期節奏加快';
+        }
+        const dir = deltaMin > 0 ? `⏪ 延後 ${deltaMin} 分` : `⏩ 提前 ${Math.abs(deltaMin)} 分`;
+        lastEtaReason[room.id] = { text: `${dir}（${reason}）`, ts: nowMs };
+      }
+    }
+    lastEtaSnapshot[room.id] = { myNum, etaTs: pred.etaTs, ts: nowMs };
+  }
+
+  function trackTargetCompletion(room) {
+    const roomCfg = config.rooms[room.id] || {};
+    const myNum = parseCallNumber(roomCfg.myNumber);
+    const tl = timelineStore[room.id];
+    if (myNum === null || !tl || tl.isClosed || room.lastNum === null) return;
+
+    const baseNum = tl.highWaterMark !== null ? tl.highWaterMark : room.lastNum;
+    const key = `${room.id}_${myNum}`;
+
+    if (baseNum < myNum) {
+      if (!targetWatchStart[key]) {
+        const pred = predictWaitTime(room.id, myNum - baseNum);
+        targetWatchStart[key] = {
+          roomId: room.id,
+          myNum,
+          startNum: baseNum,
+          startTs: Date.now(),
+          initialEtaTs: pred && pred.ready ? pred.etaTs : null
+        };
+      }
+      return;
+    }
+
+    // 當進度超過我的號碼（代表已經看完下一號開始）且本次有全程追蹤過，彈出看診完成總結卡
+    if (baseNum > myNum && targetWatchStart[key] && !completedSummaryShown.has(key)) {
+      completedSummaryShown.add(key);
+      const watch = targetWatchStart[key];
+      const waitedMin = Math.max(1, Math.round((Date.now() - watch.startTs) / 60000));
+      const errMin =
+        watch.initialEtaTs !== null
+          ? Math.round(Math.abs(Date.now() - watch.initialEtaTs) / 60000)
+          : null;
+      const pace = getRoomPaceSummary(room.id);
+      showCompletionCard(room, {
+        myNum,
+        startNum: watch.startNum,
+        waitedMin,
+        errMin,
+        avgMinPerNum: pace.ready ? pace.avgMinPerNum : null
+      });
+    }
+  }
+
+  async function probeServerForFreeze(nowMs) {
+    if (freezeProbeInFlight) return;
+    const anyRoomActive = discoveredRooms.some((r) => {
+      const tl = timelineStore[r.id];
+      return r.lastNum !== null && !(tl && tl.isClosed);
+    });
+    if (!anyRoomActive) {
+      freezeProbeStatus = '';
+      return;
+    }
+    const idleMs = nowMs - lastAnyRoomChangeTs;
+    if (idleMs < 8 * 60 * 1000) {
+      freezeProbeStatus = '';
+      return;
+    }
+    if (nowMs - lastFreezeProbeTs < 3 * 60 * 1000) return;
+
+    freezeProbeInFlight = true;
+    lastFreezeProbeTs = nowMs;
+    try {
+      const res = await fetch(location.href, { cache: 'no-store', credentials: 'same-origin' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const html = await res.text();
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      let mismatch = null;
+      for (const room of discoveredRooms) {
+        const remoteEl = doc.getElementById(room.id);
+        if (!remoteEl) continue;
+        const remoteNum = parseCallNumber(remoteEl.textContent || '');
+        if (remoteNum !== null && room.lastNum !== null && remoteNum !== room.lastNum) {
+          mismatch = { room, remoteNum };
+          break;
+        }
+      }
+      if (mismatch) {
+        freezeProbeStatus = '⚠️ 網頁進度卡住';
+        addLog(
+          `⚠️ 偵測到原網頁靜默卡住（${mismatch.room.speechName} 伺服器已到 #${mismatch.remoteNum}），${config.autoReloadOnFreeze ? '即將自動重整恢復' : '建議手動按 F5'}`,
+          'urgent'
+        );
+        sendDesktopNotification(
+          '⚠️ 看診網頁進度卡住',
+          `${mismatch.room.speechName} 伺服器最新進度已到 #${mismatch.remoteNum}，正在恢復同步`
+        );
+        if (config.autoReloadOnFreeze) {
+          setTimeout(() => location.reload(), 1200);
+        }
+      } else {
+        freezeProbeStatus = '🟢 連線正常';
+      }
+    } catch (_) {
+      freezeProbeStatus = '⚠️ 連線探測失敗';
+    } finally {
+      freezeProbeInFlight = false;
+    }
+  }
+
+  function startHeartbeatTicker() {
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    heartbeatTimer = setInterval(() => {
+      tickHeartbeatUI();
+    }, 1000);
+  }
+
+  function tickHeartbeatUI() {
+    const room = getPrimaryTrackedRoom();
+    if (!room) return;
+    const hb = getCurrentPatientHeartbeat(room);
+    const fillEls = document.querySelectorAll('[data-mpvr-hb-fill]');
+    const textEls = document.querySelectorAll('[data-mpvr-hb-text]');
+    const statusEls = document.querySelectorAll('[data-mpvr-hb-status]');
+
+    if (!hb.active) {
+      fillEls.forEach((el) => { el.style.width = '0%'; });
+      textEls.forEach((el) => { el.textContent = hb.isClosed ? '休診中' : '--:--'; });
+      statusEls.forEach((el) => { el.textContent = ''; });
+      return;
+    }
+
+    const color =
+      hb.status === 'late-suspect'
+        ? '#8b5cf6'
+        : hb.status === 'slow'
+          ? '#f59e0b'
+          : '#3b82f6';
+    fillEls.forEach((el) => {
+      el.style.width = `${hb.pct}%`;
+      el.style.background = color;
+    });
+    textEls.forEach((el) => {
+      el.textContent = `已看 ${hb.elapsedStr} / 均速 ${hb.refStr}`;
+    });
+    statusEls.forEach((el) => {
+      el.textContent = hb.statusText;
+      el.style.color = color;
+    });
   }
 
   function checkAllRooms(source = 'poll') {
@@ -2211,20 +2645,24 @@
           const tlInfo = recordTimelineEvent(room.id, newNum, nowMs, { fromThrottled });
           recordTimingObservation(room.id, oldNum, newNum, nowMs, tlInfo, { fromThrottled });
           if (!tlInfo.isMisclickUndo) {
+            updateEtaShiftReason(room, tlInfo);
             evaluateRoomChange(room, newNum);
           }
         }
       } else if (checkAutoCloseStaleRoom(room, nowMs)) {
         anyChanged = true;
       }
+      trackTargetCompletion(room);
     }
 
     if (anyChanged || source === 'init') {
       updateRoomBadges();
     }
     checkDepartureAlerts();
+    probeServerForFreeze(nowMs);
     updateTabTitleAndFavicon();
     updatePipWindow();
+    updateZenHero();
     renderTimelineChart(anyChanged || source === 'init');
     updateLastCheckTime();
   }
@@ -2327,6 +2765,12 @@
             </div>
             <button type="button" class="mpvr-chart-btn ${config.showFutureNumbers ? 'mpvr-toggle-on' : ''}" id="mpvr-future-toggle-btn" title="切換是否於時間軸顯示預估後續號碼位置">
               🔮 預測號:${config.showFutureNumbers ? '開' : '關'}
+            </button>
+            <button type="button" class="mpvr-chart-btn ${config.zenMode ? 'mpvr-toggle-on' : ''}" id="mpvr-zen-btn" title="切換全畫面專注候診模式（Alt+Z）">
+              ✨ 專注
+            </button>
+            <button type="button" class="mpvr-chart-btn ${config.darkMode ? 'mpvr-toggle-on' : ''}" id="mpvr-dark-btn" title="切換深色主題（Alt+D）">
+              ${config.darkMode ? '☀️ 淺色' : '🌙 深色'}
             </button>
             <button type="button" class="mpvr-chart-btn" id="mpvr-analytics-btn" title="檢視星期×診次歷史均速熱力圖與統計分析">
               📊 分析
@@ -2508,6 +2952,14 @@
       renderTimelineChart(true);
     });
 
+    document.getElementById('mpvr-zen-btn').addEventListener('click', () => {
+      toggleZenMode();
+    });
+
+    document.getElementById('mpvr-dark-btn').addEventListener('click', () => {
+      toggleDarkMode();
+    });
+
     document.getElementById('mpvr-analytics-btn').addEventListener('click', () => {
       openAnalyticsModal();
     });
@@ -2583,6 +3035,7 @@
         renderTimelineChart(true);
         updateTabTitleAndFavicon();
         updatePipWindow();
+        updateZenHero();
       });
       tabsEl.appendChild(btn);
     }
@@ -2727,7 +3180,19 @@
         }
       }
 
-      summaryEl.innerHTML = `<div>⏱ ${avgText}</div>${targetText}`;
+      const conf = getPaceConfidence(pace);
+      const confBadge = `<span class="mpvr-conf-badge ${conf.level}" title="${escapeHtmlAttr(conf.detail)}">${conf.label}</span>`;
+      const reasonObj = lastEtaReason[room.id];
+      const reasonHtml =
+        !isClosed && reasonObj && nowMs - reasonObj.ts < 20 * 60 * 1000
+          ? `<span class="mpvr-reason-pill">${escapeHtml(reasonObj.text)}</span>`
+          : '';
+      const hbHtml = !isClosed
+        ? `<div class="mpvr-hb-row"><span class="mpvr-hb-label">💓 目前 #${room.lastNum}</span><div class="mpvr-hb-track"><div class="mpvr-hb-fill" data-mpvr-hb-fill style="width:0%;"></div></div><span class="mpvr-hb-text" data-mpvr-hb-text>--:--</span><span class="mpvr-hb-status" data-mpvr-hb-status></span></div>`
+        : '';
+
+      summaryEl.innerHTML = `<div>⏱ ${avgText} ${confBadge}</div>${targetText}${reasonHtml ? `<div>${reasonHtml}</div>` : ''}${hbHtml}`;
+      tickHeartbeatUI();
     }
 
     const events = tl.events || [];
@@ -4064,6 +4529,316 @@
         font-size: 10px;
         opacity: 0.78;
       }
+
+      /* v3.0 Heartbeat, Confidence & Reason Badges */
+      .mpvr-conf-badge {
+        display: inline-block;
+        font-size: 10.5px;
+        font-weight: 600;
+        padding: 1px 6px;
+        border-radius: 999px;
+        margin-left: 4px;
+      }
+      .mpvr-conf-badge.high { background: #dcfce7; color: #166534; }
+      .mpvr-conf-badge.mid { background: #fef3c7; color: #92400e; }
+      .mpvr-conf-badge.low { background: #e2e8f0; color: #475569; }
+      .mpvr-reason-pill {
+        display: inline-block;
+        font-size: 11px;
+        font-weight: 600;
+        color: #4338ca;
+        background: #eef2ff;
+        border: 1px solid #c7d2fe;
+        border-radius: 6px;
+        padding: 1px 7px;
+      }
+      .mpvr-hb-row {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        margin-top: 2px;
+        font-size: 11px;
+      }
+      .mpvr-hb-label {
+        font-weight: 700;
+        white-space: nowrap;
+      }
+      .mpvr-hb-track {
+        flex: 1;
+        min-width: 60px;
+        height: 6px;
+        background: #e2e8f0;
+        border-radius: 999px;
+        overflow: hidden;
+      }
+      .mpvr-hb-fill {
+        height: 100%;
+        width: 0%;
+        background: #3b82f6;
+        border-radius: 999px;
+        transition: width 0.5s linear, background-color 0.3s ease;
+      }
+      .mpvr-hb-text {
+        font-variant-numeric: tabular-nums;
+        color: #475569;
+        white-space: nowrap;
+      }
+      .mpvr-hb-status {
+        font-weight: 700;
+        white-space: nowrap;
+      }
+
+      /* v3.0 Zen Dashboard Overlay */
+      #mpvr-zen-backdrop {
+        display: none;
+        position: fixed;
+        inset: 0;
+        z-index: 999990;
+        background: #f1f5f9;
+      }
+      #mpvr-zen-hero {
+        display: none;
+        position: fixed;
+        top: 14px;
+        left: 14px;
+        right: 14px;
+        height: 108px;
+        z-index: 999997;
+        border-radius: 14px;
+        padding: 14px 18px;
+        background: #ffffff;
+        border: 1px solid #cbd5e1;
+        box-shadow: 0 10px 28px rgba(15, 23, 42, 0.12);
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft JhengHei", "Noto Sans TC", sans-serif;
+      }
+      body.mpvr-zen-mode #mpvr-zen-backdrop {
+        display: block;
+      }
+      body.mpvr-zen-mode #mpvr-zen-hero {
+        display: flex;
+      }
+      body.mpvr-zen-mode #mpvr-chart-root {
+        top: 134px;
+        left: 14px;
+        right: 386px;
+        bottom: 14px;
+      }
+      body.mpvr-zen-mode .mpvr-chart-card {
+        width: 100%;
+        max-width: 100%;
+      }
+      body.mpvr-zen-mode #mpvr-root {
+        top: 134px;
+        bottom: 14px;
+        right: 14px;
+      }
+      body.mpvr-zen-mode .mpvr-card {
+        height: 100%;
+        max-height: 100%;
+      }
+      .mpvr-zen-left {
+        display: flex;
+        align-items: center;
+        gap: 16px;
+        min-width: 0;
+        flex: 1;
+      }
+      .mpvr-zen-num-box {
+        background: #0f172a;
+        color: #ffffff;
+        border-radius: 12px;
+        padding: 8px 16px;
+        text-align: center;
+        min-width: 108px;
+        flex-shrink: 0;
+      }
+      .mpvr-zen-room {
+        font-size: 11px;
+        color: #93c5fd;
+        font-weight: 600;
+      }
+      .mpvr-zen-num {
+        font-size: 30px;
+        font-weight: 800;
+        line-height: 1.1;
+      }
+      .mpvr-zen-action {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        min-width: 0;
+        flex: 1;
+      }
+      .mpvr-zen-badge {
+        display: inline-flex;
+        align-items: center;
+        width: fit-content;
+        font-size: 11.5px;
+        font-weight: 700;
+        padding: 2px 9px;
+        border-radius: 999px;
+      }
+      .mpvr-zen-badge.calm { background: #dcfce7; color: #166534; }
+      .mpvr-zen-badge.prep { background: #fef3c7; color: #92400e; }
+      .mpvr-zen-badge.leave { background: #ffedd5; color: #c2410c; }
+      .mpvr-zen-badge.urgent { background: #fee2e2; color: #b91c1c; }
+      .mpvr-zen-badge.idle, .mpvr-zen-badge.closed { background: #e2e8f0; color: #334155; }
+      .mpvr-zen-headline {
+        font-size: 18px;
+        font-weight: 800;
+        color: #0f172a;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .mpvr-zen-subline {
+        font-size: 12px;
+        color: #475569;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .mpvr-zen-right {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-end;
+        gap: 8px;
+        flex-shrink: 0;
+      }
+      .mpvr-zen-btns {
+        display: flex;
+        gap: 6px;
+      }
+      .mpvr-zen-btn {
+        border: 1px solid #cbd5e1;
+        background: #f8fafc;
+        color: #1e293b;
+        border-radius: 8px;
+        padding: 5px 10px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .mpvr-zen-btn:hover {
+        background: #e2e8f0;
+      }
+
+      /* v3.0 Completion Summary Card */
+      #mpvr-complete-toast {
+        position: fixed;
+        top: 18px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 1000003;
+        background: #0f172a;
+        color: #f8fafc;
+        border: 1px solid #334155;
+        border-radius: 14px;
+        padding: 14px 18px;
+        box-shadow: 0 18px 40px rgba(0, 0, 0, 0.35);
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        min-width: 320px;
+        max-width: calc(100vw - 32px);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft JhengHei", "Noto Sans TC", sans-serif;
+      }
+
+      /* v3.0 Dark Theme */
+      body.mpvr-dark #mpvr-zen-backdrop {
+        background: #020617;
+      }
+      body.mpvr-dark #mpvr-zen-hero,
+      body.mpvr-dark .mpvr-card,
+      body.mpvr-dark .mpvr-chart-card,
+      body.mpvr-dark .mpvr-analytics-modal {
+        background: #0f172a;
+        border-color: #334155;
+        color: #f1f5f9;
+      }
+      body.mpvr-dark .mpvr-zen-headline {
+        color: #f8fafc;
+      }
+      body.mpvr-dark .mpvr-zen-subline,
+      body.mpvr-dark .mpvr-pace-line,
+      body.mpvr-dark .mpvr-room-sub,
+      body.mpvr-dark .mpvr-footer,
+      body.mpvr-dark .mpvr-hb-text,
+      body.mpvr-dark .mpvr-chart-legend,
+      body.mpvr-dark .mpvr-cloud-status {
+        color: #94a3b8;
+      }
+      body.mpvr-dark .mpvr-section,
+      body.mpvr-dark .mpvr-chart-summary,
+      body.mpvr-dark .mpvr-kpi-card {
+        background: #1e293b;
+        border-color: #334155;
+        color: #e2e8f0;
+      }
+      body.mpvr-dark .mpvr-section-title,
+      body.mpvr-dark .mpvr-kpi-val {
+        color: #e2e8f0;
+      }
+      body.mpvr-dark .mpvr-chart-canvas-wrap {
+        background: #0b1220;
+        border-color: #334155;
+      }
+      body.mpvr-dark .mpvr-num-input,
+      body.mpvr-dark .mpvr-text-input,
+      body.mpvr-dark .mpvr-btn-secondary,
+      body.mpvr-dark .mpvr-zen-btn,
+      body.mpvr-dark .mpvr-chart-tab {
+        background: #1e293b;
+        border-color: #475569;
+        color: #f1f5f9;
+      }
+      body.mpvr-dark .mpvr-chart-tab.active {
+        background: #2563eb;
+        border-color: #2563eb;
+        color: #ffffff;
+      }
+      body.mpvr-dark .mpvr-late-bar {
+        background: #292111;
+        border-color: #854d0e;
+      }
+      body.mpvr-dark .mpvr-late-title {
+        color: #fcd34d;
+      }
+      body.mpvr-dark .mpvr-eta-box {
+        background: #172554;
+        border-color: #1d4ed8;
+        color: #dbeafe;
+      }
+      body.mpvr-dark .mpvr-eta-meta {
+        color: #93c5fd;
+      }
+      body.mpvr-dark .mpvr-log-entry {
+        background: #0f172a;
+        color: #e2e8f0;
+      }
+      body.mpvr-dark .mpvr-slot-badge {
+        background: #334155;
+        color: #f1f5f9;
+      }
+      body.mpvr-dark .mpvr-hb-track {
+        background: #334155;
+      }
+      body.mpvr-dark .mpvr-heatmap-table th {
+        background: #1e293b;
+        color: #e2e8f0;
+        border-color: #334155;
+      }
+      body.mpvr-dark .mpvr-heatmap-table td {
+        border-color: #334155;
+      }
+      body.mpvr-dark .mpvr-hm-empty {
+        background: #0f172a;
+        color: #475569;
+      }
     `;
 
     if (typeof GM_addStyle === 'function') {
@@ -4250,6 +5025,7 @@
     const isClosed = Boolean((tl && tl.isClosed) || room.lastNum === null);
     const roomCfg = config.rooms[room.id] || {};
     const myNum = parseCallNumber(roomCfg.myNumber);
+    const patient = getRoomPatientLabel(room.id);
     const baseNum = tl && tl.highWaterMark !== null ? tl.highWaterMark : room.lastNum;
     const rem = !isClosed && myNum !== null && baseNum !== null ? myNum - baseNum : null;
     const pred = rem !== null && rem > 0 ? predictWaitTime(room.id, rem) : null;
@@ -4292,7 +5068,7 @@
       </div>
       <div class="main">
         <span class="cur">${isClosed ? '--' : `#${room.lastNum}`}</span>
-        ${myNum !== null ? `<span class="target">目標 #${myNum}</span>` : ''}
+        ${myNum !== null ? `<span class="target">${patient ? `${escapeHtml(patient)} ` : ''}目標 #${myNum}</span>` : ''}
       </div>
       <div class="meta">${line1}${line2 ? `<br/>${line2}` : ''}</div>
     `;
@@ -4421,12 +5197,160 @@
     if (closeBtn) closeBtn.addEventListener('click', closeAnalyticsModal);
   }
 
+  // ---------- v3.0 Zen Dashboard, Dark Theme & Completion Summary Card ----------
+  function applyThemeAndZenMode() {
+    document.body.classList.toggle('mpvr-dark', Boolean(config.darkMode));
+    document.body.classList.toggle('mpvr-zen-mode', Boolean(config.zenMode));
+    const zenBtn = document.getElementById('mpvr-zen-btn');
+    if (zenBtn) zenBtn.classList.toggle('mpvr-toggle-on', Boolean(config.zenMode));
+    const darkBtn = document.getElementById('mpvr-dark-btn');
+    if (darkBtn) {
+      darkBtn.classList.toggle('mpvr-toggle-on', Boolean(config.darkMode));
+      darkBtn.textContent = config.darkMode ? '☀️ 淺色' : '🌙 深色';
+    }
+    if (config.zenMode && config.chartCollapsed) {
+      config.chartCollapsed = false;
+      const card = document.getElementById('mpvr-chart-card');
+      const btn = document.getElementById('mpvr-chart-collapse-btn');
+      if (card) card.classList.remove('collapsed');
+      if (btn) btn.textContent = '收合';
+      saveConfig();
+    }
+    updateZenHero();
+    setTimeout(() => renderTimelineChart(true), 60);
+  }
+
+  function toggleZenMode() {
+    config.zenMode = !config.zenMode;
+    saveConfig();
+    applyThemeAndZenMode();
+  }
+
+  function toggleDarkMode() {
+    config.darkMode = !config.darkMode;
+    saveConfig();
+    applyThemeAndZenMode();
+  }
+
+  function createZenShell() {
+    if (!document.getElementById('mpvr-zen-backdrop')) {
+      const bg = document.createElement('div');
+      bg.id = 'mpvr-zen-backdrop';
+      document.body.appendChild(bg);
+    }
+    if (!document.getElementById('mpvr-zen-hero')) {
+      const hero = document.createElement('div');
+      hero.id = 'mpvr-zen-hero';
+      document.body.appendChild(hero);
+    }
+    updateZenHero();
+  }
+
+  function updateZenHero() {
+    const hero = document.getElementById('mpvr-zen-hero');
+    if (!hero) return;
+    const room = getPrimaryTrackedRoom();
+    if (!room) {
+      hero.innerHTML = `<div class="mpvr-zen-headline">正在偵測診間進度...</div>`;
+      return;
+    }
+
+    const action = computeActionState(room);
+    const pace = getRoomPaceSummary(room.id);
+    const conf = getPaceConfidence(pace);
+    const tl = timelineStore[room.id];
+    const isClosed = Boolean((tl && tl.isClosed) || room.lastNum === null);
+    const reasonObj = lastEtaReason[room.id];
+    const reasonPill =
+      !isClosed && reasonObj && Date.now() - reasonObj.ts < 20 * 60 * 1000
+        ? `<span class="mpvr-reason-pill">${escapeHtml(reasonObj.text)}</span>`
+        : '';
+
+    hero.innerHTML = `
+      <div class="mpvr-zen-left">
+        <div class="mpvr-zen-num-box">
+          <div class="mpvr-zen-room">${escapeHtml(room.speechName)} · ${escapeHtml(pace.slotLabel)}</div>
+          <div class="mpvr-zen-num">${isClosed ? '--' : `#${room.lastNum}`}</div>
+        </div>
+        <div class="mpvr-zen-action">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span class="mpvr-zen-badge ${action.tone}">${action.badge}</span>
+            <span class="mpvr-conf-badge ${conf.level}">${conf.label}</span>
+            ${reasonPill}
+          </div>
+          <div class="mpvr-zen-headline">${escapeHtml(action.headline)}</div>
+          <div class="mpvr-zen-subline">
+            <span>${escapeHtml(action.subline)}</span>
+            ${!isClosed ? `<span style="margin-left:auto;" data-mpvr-hb-text>--:--</span><span data-mpvr-hb-status style="font-weight:700;"></span>` : ''}
+          </div>
+        </div>
+      </div>
+      <div class="mpvr-zen-right">
+        <div class="mpvr-zen-btns">
+          <button type="button" class="mpvr-zen-btn" id="mpvr-zen-dark-btn">${config.darkMode ? '☀️ 淺色' : '🌙 深色'}</button>
+          <button type="button" class="mpvr-zen-btn" id="mpvr-zen-pip-btn">🪟 懸浮窗</button>
+          <button type="button" class="mpvr-zen-btn" id="mpvr-zen-exit-btn">✕ 還原原網頁</button>
+        </div>
+        ${!isClosed ? `<div class="mpvr-hb-track" style="width:210px;"><div class="mpvr-hb-fill" data-mpvr-hb-fill style="width:0%;"></div></div>` : ''}
+      </div>
+    `;
+
+    const dBtn = document.getElementById('mpvr-zen-dark-btn');
+    if (dBtn) dBtn.onclick = toggleDarkMode;
+    const pBtn = document.getElementById('mpvr-zen-pip-btn');
+    if (pBtn) pBtn.onclick = togglePipWindow;
+    const eBtn = document.getElementById('mpvr-zen-exit-btn');
+    if (eBtn) eBtn.onclick = toggleZenMode;
+    tickHeartbeatUI();
+  }
+
+  function showCompletionCard(room, info) {
+    const old = document.getElementById('mpvr-complete-toast');
+    if (old) old.remove();
+
+    const patient = getRoomPatientLabel(room.id);
+    const errText = info.errMin !== null ? `｜原預估誤差僅 ${info.errMin} 分鐘` : '';
+    const paceText = info.avgMinPerNum ? `｜今日均速 ${info.avgMinPerNum.toFixed(1)} 分/號` : '';
+
+    const el = document.createElement('div');
+    el.id = 'mpvr-complete-toast';
+    el.innerHTML = `
+      <div style="font-size:15px;font-weight:800;color:#34d399;">
+        🎉 ${escapeHtml(room.speechName)} ${patient ? `${escapeHtml(patient)} ` : ''}#${info.myNum} 看診完成！
+      </div>
+      <div style="font-size:12.5px;color:#e2e8f0;">
+        從 #${info.startNum} 等到 #${info.myNum} 共追蹤約 <strong>${info.waitedMin} 分鐘</strong>${errText}${paceText}
+      </div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:4px;">
+        <button type="button" class="mpvr-btn mpvr-btn-sm mpvr-btn-primary" id="mpvr-complete-clear">清空我的號碼</button>
+        <button type="button" class="mpvr-btn mpvr-btn-sm mpvr-btn-secondary" id="mpvr-complete-close">保留並關閉</button>
+      </div>
+    `;
+    document.body.appendChild(el);
+
+    document.getElementById('mpvr-complete-clear').onclick = () => {
+      if (config.rooms[room.id]) {
+        config.rooms[room.id].myNumber = '';
+        saveConfig();
+        renderRoomList();
+        renderTimelineChart(true);
+        updateTabTitleAndFavicon();
+        updatePipWindow();
+        updateZenHero();
+      }
+      el.remove();
+    };
+    document.getElementById('mpvr-complete-close').onclick = () => el.remove();
+  }
+
   function bindGlobalShortcuts() {
     window.addEventListener('keydown', (e) => {
       const tag = (e.target && e.target.tagName) || '';
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.key === 'Escape') {
         closeAnalyticsModal();
+        const toast = document.getElementById('mpvr-complete-toast');
+        if (toast) toast.remove();
         return;
       }
       if (!e.altKey) return;
@@ -4438,6 +5362,12 @@
       } else if (k === 'p') {
         e.preventDefault();
         togglePipWindow();
+      } else if (k === 'z') {
+        e.preventDefault();
+        toggleZenMode();
+      } else if (k === 'd') {
+        e.preventDefault();
+        toggleDarkMode();
       } else if (k === 'f') {
         e.preventDefault();
         chartAutoFollow = true;
@@ -4458,7 +5388,7 @@
         <div class="mpvr-header" id="mpvr-header">
           <div class="mpvr-title-wrap">
             <span class="mpvr-dot" id="mpvr-dot"></span>
-            <span>🔊 看診語音報號助手 v2.0</span>
+            <span>🔊 看診語音報號助手 v3.0</span>
           </div>
           <button type="button" class="mpvr-toggle-collapse" id="mpvr-collapse-btn">
             ${config.collapsed ? '展開' : '收合'}
@@ -4491,6 +5421,10 @@
               <label class="mpvr-radio-label">
                 <input type="radio" name="mpvr-mode" value="all" ${config.mode === 'all' ? 'checked' : ''} />
                 <span>每跳一號都語音報號（接近時加播報到提醒）</span>
+              </label>
+              <label class="mpvr-radio-label" title="平時安靜不打擾，每 5 號、剩 30/15/10 分鐘與進入提前提醒區時才播報">
+                <input type="radio" name="mpvr-mode" value="milestone" ${config.mode === 'milestone' ? 'checked' : ''} />
+                <span>里程碑智慧播報（每 5 號／30・15・10 分／靠近時）</span>
               </label>
               <label class="mpvr-radio-label">
                 <input type="radio" name="mpvr-mode" value="near" ${config.mode === 'near' ? 'checked' : ''} />
@@ -4527,6 +5461,10 @@
               </div>
             </div>
             <div class="mpvr-inline-row">
+              <span>中文語音人聲：</span>
+              <select id="mpvr-voice-select" class="mpvr-text-input" style="width:185px;"></select>
+            </div>
+            <div class="mpvr-inline-row">
               <span>每次跳號播報次數：</span>
               <select id="mpvr-repeat-select" class="mpvr-num-input" style="width:76px;">
                 <option value="1" ${Number(config.repeat) === 1 ? 'selected' : ''}>1 次</option>
@@ -4549,6 +5487,12 @@
               <label class="mpvr-radio-label" title="即將到號、已到號或該出門時同步發送系統桌面通知">
                 <input type="checkbox" id="mpvr-desktop-notify" ${config.desktopNotify ? 'checked' : ''} />
                 <span>同步發送系統桌面通知（切視窗也不漏接）</span>
+              </label>
+            </div>
+            <div class="mpvr-inline-row">
+              <label class="mpvr-radio-label" title="久無動靜時背景檢查伺服器號碼，若原網頁靜默卡死則自動重整恢復">
+                <input type="checkbox" id="mpvr-auto-reload-freeze" ${config.autoReloadOnFreeze ? 'checked' : ''} />
+                <span>網頁靜默卡死自動重整自癒</span>
               </label>
             </div>
           </div>
@@ -4614,9 +5558,12 @@
     const rateInput = document.getElementById('mpvr-rate-input');
     const volInput = document.getElementById('mpvr-vol-input');
     const repeatSelect = document.getElementById('mpvr-repeat-select');
+    const voiceSelect = document.getElementById('mpvr-voice-select');
     const mutePageAudioEl = document.getElementById('mpvr-mute-page-audio');
     const chimeBeforeSpeechEl = document.getElementById('mpvr-chime-before-speech');
     const desktopNotifyEl = document.getElementById('mpvr-desktop-notify');
+    const autoReloadFreezeEl = document.getElementById('mpvr-auto-reload-freeze');
+    populateVoiceSelector();
 
     const cloudToggle = document.getElementById('mpvr-cloud-toggle');
     const cloudBody = document.getElementById('mpvr-cloud-body');
@@ -4756,6 +5703,7 @@
       renderTimelineChart(true);
       updateTabTitleAndFavicon();
       updatePipWindow();
+      updateZenHero();
     });
 
     commuteInput.addEventListener('input', () => {
@@ -4767,6 +5715,7 @@
       renderTimelineChart(true);
       updateTabTitleAndFavicon();
       updatePipWindow();
+      updateZenHero();
     });
 
     rateInput.addEventListener('input', () => {
@@ -4786,6 +5735,13 @@
       saveConfig();
     });
 
+    if (voiceSelect) {
+      voiceSelect.addEventListener('change', () => {
+        config.voiceName = voiceSelect.value;
+        saveConfig();
+      });
+    }
+
     mutePageAudioEl.addEventListener('change', () => {
       config.mutePageAudio = mutePageAudioEl.checked;
       saveConfig();
@@ -4804,6 +5760,13 @@
         Notification.requestPermission().catch(() => {});
       }
     });
+
+    if (autoReloadFreezeEl) {
+      autoReloadFreezeEl.addEventListener('change', () => {
+        config.autoReloadOnFreeze = autoReloadFreezeEl.checked;
+        saveConfig();
+      });
+    }
   }
 
   function renderRoomList() {
@@ -4833,9 +5796,10 @@
           </span>
         </div>
         <div class="mpvr-room-sub">
-          <label style="margin:0; font-weight:normal;">
+          <label style="margin:0; font-weight:normal; display:flex; align-items:center; gap:4px;">
             我的號碼：
-            <input type="number" class="mpvr-num-input mpvr-my-num" placeholder="選填" min="1" value="${escapeHtml(roomCfg.myNumber)}" />
+            <input type="number" class="mpvr-num-input mpvr-my-num" style="width:62px;" placeholder="選填" min="1" value="${escapeHtml(roomCfg.myNumber)}" />
+            <input type="text" class="mpvr-num-input mpvr-patient-name" style="width:66px;" placeholder="暱稱" maxlength="10" title="家庭成員暱稱（選填，如：爸爸、妹妹），語音與通知會直接呼喊" value="${escapeHtml(roomCfg.patientName || '')}" />
           </label>
           <span class="mpvr-status-tag" data-role="proximity" style="display:none;"></span>
         </div>
@@ -4845,6 +5809,7 @@
 
       const checkEl = item.querySelector('.mpvr-room-check');
       const myNumEl = item.querySelector('.mpvr-my-num');
+      const patientEl = item.querySelector('.mpvr-patient-name');
 
       checkEl.addEventListener('change', () => {
         config.rooms[room.id] = {
@@ -4861,6 +5826,7 @@
         renderTimelineChart(true);
         updateTabTitleAndFavicon();
         updatePipWindow();
+        updateZenHero();
       });
 
       myNumEl.addEventListener('input', () => {
@@ -4869,13 +5835,27 @@
           myNumber: myNumEl.value.trim()
         };
         leaveAlertedKeys.clear();
+        milestoneAlertedKeys.clear();
         saveConfig();
         updateNearHint();
         updateRoomBadges();
         renderTimelineChart(true);
         updateTabTitleAndFavicon();
         updatePipWindow();
+        updateZenHero();
       });
+
+      if (patientEl) {
+        patientEl.addEventListener('input', () => {
+          config.rooms[room.id] = {
+            ...(config.rooms[room.id] || {}),
+            patientName: patientEl.value.trim()
+          };
+          saveConfig();
+          updatePipWindow();
+          updateZenHero();
+        });
+      }
 
       listEl.appendChild(item);
     }
@@ -5012,7 +5992,10 @@
 
     if (anyRoomActive && idleMs >= STALL_WARN_MS) {
       const idleMin = Math.floor(idleMs / 60000);
-      el.innerHTML = `<span class="mpvr-stall-warn" title="超過 15 分鐘無任何診間跳號，請確認網路或重新整理網頁">⚠️ 已 ${idleMin} 分未變動</span>`;
+      const probeTxt = freezeProbeStatus ? `｜${freezeProbeStatus}` : '';
+      el.innerHTML = `<span class="mpvr-stall-warn" title="超過 15 分鐘無任何診間跳號，系統已背景偵測連線狀態">⚠️ 已 ${idleMin} 分未變動${probeTxt}</span>`;
+    } else if (freezeProbeStatus) {
+      el.textContent = `${freezeProbeStatus} · ${new Date(now).toTimeString().slice(0, 8)}`;
     } else {
       el.textContent = `檢查：${new Date(now).toTimeString().slice(0, 8)}`;
     }
@@ -5051,16 +6034,22 @@
 
     if ('speechSynthesis' in window) {
       refreshVoices();
-      window.speechSynthesis.addEventListener('voiceschanged', refreshVoices);
+      window.speechSynthesis.addEventListener('voiceschanged', () => {
+        refreshVoices();
+        populateVoiceSelector();
+      });
     }
 
     injectStyles();
     discoverRooms();
+    createZenShell();
     createChartPanel();
     createPanel();
+    applyThemeAndZenMode();
     bindGlobalShortcuts();
     attachObservers();
     startPolling();
+    startHeartbeatTicker();
     checkAllRooms('init');
 
     if (cloudConfig.autoSync && cloudConfig.token && cloudConfig.gistId) {
