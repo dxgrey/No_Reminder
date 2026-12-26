@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Mainpi 看診進度語音報號助手
 // @namespace    https://github.com/dxgrey/No_Reminder
-// @version      3.0.0
+// @version      3.0.1
 // @description  在 mainpi.com 看診進度頁提供專注候診模式＋深色主題、紅綠燈行動卡、即時讀秒心跳環、里程碑智慧語音與中文人聲選擇、家庭暱稱播報、網頁靜默斷線自癒、雙軌過號佇列預測模型、通勤出發倒數、PiP 懸浮窗、歷史熱力圖與 GitHub Gist 雲端同步
 // @author       dxgrey
 // @match        https://www.mainpi.com/query*
@@ -304,17 +304,24 @@
       const sameDay = !data.dateStr || data.dateStr === today;
       const withinTtl = data.updatedAt && now - data.updatedAt < TIMELINE_TTL_MS;
       if (sameDay && withinTtl) {
-        const firstEvt = Array.isArray(data.events) && data.events.length ? data.events[0] : null;
+        const cleanEvents = (Array.isArray(data.events) ? data.events : []).filter(
+          (ev) => ev && Number.isFinite(ev.num) && ev.num > 0
+        );
+        const cleanLate = normalizeLateList(data.lateList, data.updatedAt || now).filter(
+          (item) => item.num > 0
+        );
+        const firstEvt = cleanEvents.length ? cleanEvents[0] : null;
         const firstTs = firstEvt ? firstEvt.ts : data.updatedAt;
+        const rawHwm = data.highWaterMark ?? null;
         cleaned[roomId] = {
           dateStr: today,
           dayKey: data.dayKey || getDayKey(new Date(firstTs)),
           sessionPeriod: data.sessionPeriod || inferPeriodFromHour(new Date(firstTs), firstEvt ? firstEvt.num : null),
           isClosed: Boolean(data.isClosed),
           autoClosed: Boolean(data.autoClosed),
-          highWaterMark: data.highWaterMark ?? null,
-          lateList: normalizeLateList(data.lateList, data.updatedAt || now),
-          events: Array.isArray(data.events) ? data.events : [],
+          highWaterMark: rawHwm !== null && rawHwm > 0 ? rawHwm : null,
+          lateList: cleanLate,
+          events: cleanEvents,
           updatedAt: data.updatedAt
         };
       }
@@ -550,7 +557,7 @@
       // 同日同診段：依號碼與過號標記合併去重，優先保留 startKnown=true 與較早的絕對叫號時間 ts
       const evtMap = new Map();
       const upsertEvt = (ev) => {
-        if (!ev || !Number.isFinite(ev.num) || !Number.isFinite(ev.ts)) return;
+        if (!ev || !Number.isFinite(ev.num) || ev.num <= 0 || !Number.isFinite(ev.ts)) return;
         const key = `${ev.num}_${ev.isLateReturn ? 'L' : 'N'}`;
         const prev = evtMap.get(key);
         if (!prev) {
@@ -2069,13 +2076,22 @@
     return `診間${idx + 1}`;
   }
 
+  function isPreOpenRaw(rawText) {
+    const trimmed = (rawText || '').trim();
+    if (!trimmed || trimmed === '--' || trimmed === '-') return false;
+    const match = trimmed.match(/\d+/);
+    if (!match) return false;
+    return parseInt(match[0], 10) === 0;
+  }
+
   function parseCallNumber(rawText) {
     const trimmed = (rawText || '').trim();
     if (!trimmed || trimmed === '--' || trimmed === '-') return null;
     const match = trimmed.match(/\d+/);
     if (!match) return null;
     const num = parseInt(match[0], 10);
-    return Number.isFinite(num) ? num : null;
+    // 0 號視為開診預備，不計入看診號碼、時間軸與均速統計
+    return Number.isFinite(num) && num > 0 ? num : null;
   }
 
   function discoverRooms() {
@@ -2329,11 +2345,16 @@
     const pace = getRoomPaceSummary(room.id);
 
     if (isClosed) {
+      const preOpen = isPreOpenRaw(room.lastRaw);
       return {
-        tone: 'closed',
-        badge: '🌙 休診中',
-        headline: tl && tl.autoClosed ? '本診段已推定結束' : '目前尚未開診／已休診',
-        subline: '待開診跳號後自動恢復追蹤'
+        tone: preOpen ? 'prep' : 'closed',
+        badge: preOpen ? '⏳ 開診預備中' : '🌙 休診中',
+        headline: preOpen
+          ? '目前顯示 0 號（開診預備中）'
+          : tl && tl.autoClosed
+            ? '本診段已推定結束'
+            : '目前尚未開診／已休診',
+        subline: preOpen ? '0 號不計入統計，待正式叫號後自動開始追蹤' : '待開診跳號後自動恢復追蹤'
       };
     }
 
@@ -2640,7 +2661,13 @@
 
         if (newNum === null && oldNum !== null) {
           markRoomSessionClosed(room.id, nowMs, { autoClosed: false });
-          addLog(`${room.speechName}已顯示 --，本診段結束`, 'info');
+          if (isPreOpenRaw(rawText)) {
+            addLog(`${room.speechName}已顯示 0 號（開診預備中）`, 'info');
+          } else {
+            addLog(`${room.speechName}已顯示 --，本診段結束`, 'info');
+          }
+        } else if (newNum === null && oldNum === null && isPreOpenRaw(rawText)) {
+          addLog(`${room.speechName}已顯示 0 號（開診預備中，待正式叫號）`, 'info');
         } else if (newNum !== null && newNum !== oldNum) {
           const tlInfo = recordTimelineEvent(room.id, newNum, nowMs, { fromThrottled });
           recordTimingObservation(room.id, oldNum, newNum, nowMs, tlInfo, { fromThrottled });
@@ -3158,9 +3185,12 @@
 
       let targetText = '';
       if (isClosed) {
-        const closedMsg = tl.autoClosed
-          ? '🌙 久無跳號，自動推定本診段已結束（可能下班未歸零 --）'
-          : '🌙 目前顯示 --，本診段已結束／尚未開診';
+        const preOpen = isPreOpenRaw(room.lastRaw);
+        const closedMsg = preOpen
+          ? '⏳ 目前顯示 0 號，開診預備中（不計入統計，待正式叫號開始）'
+          : tl.autoClosed
+            ? '🌙 久無跳號，自動推定本診段已結束（可能下班未歸零 --）'
+            : '🌙 目前顯示 --，本診段已結束／尚未開診';
         targetText = `<div style="color:#64748b;font-weight:600;">${closedMsg}</div>`;
       } else if (myNum !== null && baseNum !== null) {
         if (rem > 0 && pred && pred.ready) {
@@ -3200,7 +3230,7 @@
       svg.setAttribute('viewBox', '0 0 300 120');
       svg.setAttribute('width', '100%');
       svg.setAttribute('height', '120');
-      svg.innerHTML = `<text x="150" y="65" text-anchor="middle" fill="#6b7280" font-size="13">${isClosed ? '目前為休診／待診狀態（--）' : '尚未偵測到有效看診號碼'}</text>`;
+      svg.innerHTML = `<text x="150" y="65" text-anchor="middle" fill="#6b7280" font-size="13">${isPreOpenRaw(room.lastRaw) ? '目前為開診預備中（0 號不計入統計）' : isClosed ? '目前為休診／待診狀態（--）' : '尚未偵測到有效看診號碼'}</text>`;
       return;
     }
 
@@ -4909,8 +4939,9 @@
     const baseNum = tl && tl.highWaterMark !== null ? tl.highWaterMark : room.lastNum;
 
     if (isClosed) {
-      document.title = `[休診] ${room.speechName} - ${originalDocTitle}`;
-      setDynamicFavicon('--', '#64748b');
+      const preOpen = isPreOpenRaw(room.lastRaw);
+      document.title = `[${preOpen ? '開診預備' : '休診'}] ${room.speechName} - ${originalDocTitle}`;
+      setDynamicFavicon(preOpen ? '0' : '--', preOpen ? '#d97706' : '#64748b');
       return;
     }
 
@@ -5034,7 +5065,7 @@
     let line1 = '';
     let line2 = '';
     if (isClosed) {
-      line1 = '目前休診（--）';
+      line1 = isPreOpenRaw(room.lastRaw) ? '⏳ 開診預備中（0 號）' : '目前休診（--）';
     } else if (rem !== null) {
       if (rem === 0) {
         line1 = `<span class="urgent">🔔 已到號！請立即報到</span>`;
@@ -5879,7 +5910,11 @@
       const isClosed = room.lastNum === null;
 
       if (numBadge) {
-        numBadge.textContent = isClosed ? '休診（--）' : `目前：${room.lastRaw}`;
+        numBadge.textContent = isClosed
+          ? isPreOpenRaw(room.lastRaw)
+            ? '開診預備（0）'
+            : '休診（--）'
+          : `目前：${room.lastRaw}`;
         numBadge.classList.toggle('inactive', isClosed);
       }
 
