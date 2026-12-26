@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Mainpi 看診進度語音報號助手
 // @namespace    https://github.com/dxgrey/No_Reminder
-// @version      3.0.1
+// @version      3.0.2
 // @description  在 mainpi.com 看診進度頁提供專注候診模式＋深色主題、紅綠燈行動卡、即時讀秒心跳環、里程碑智慧語音與中文人聲選擇、家庭暱稱播報、網頁靜默斷線自癒、雙軌過號佇列預測模型、通勤出發倒數、PiP 懸浮窗、歷史熱力圖與 GitHub Gist 雲端同步
 // @author       dxgrey
 // @match        https://www.mainpi.com/query*
@@ -45,6 +45,9 @@
   const TIMELINE_TTL_MS = 8 * 60 * 60 * 1000;
   const LATE_EXPIRE_MS = 90 * 60 * 1000; // 過號列表 90 分鐘未出現自動移出
   const CLOUD_SYNC_DEBOUNCE_MS = 3 * 60 * 1000;
+  const STORAGE_FLUSH_INTERVAL_MS = 10 * 60 * 1000; // Level 2：RAM 緩衝 10 分鐘批次寫入 SSD
+  const CONFIG_SAVE_DEBOUNCE_MS = 500;
+  const VOICE_CHANNEL_NAME = 'mpvr_voice_lock_bc_v1';
 
   // 時間預測與邊界防護參數
   const QUICK_SKIP_SEC = 30;
@@ -129,6 +132,11 @@
   let cachedVoices = [];
   let chartAutoFollow = true;
   let lastChartRenderKey = '';
+  let lastZenHeroKey = '';
+  let lastPipRenderKey = '';
+  let cachedChartWrapW = 0;
+  let cachedChartWrapH = 0;
+  let svgTooltipsBound = false;
   let isChartHovering = false;
   let isChartDragging = false;
   let pipWindow = null;
@@ -145,6 +153,11 @@
   let freezeProbeInFlight = false;
   let freezeProbeStatus = '';
   let chimeAudioCtx = null;
+  let chimeSuspendTimer = null;
+  let voiceChannel = null;
+  let dirtyStorage = { config: false, cloud: false, stats: false, timeline: false };
+  let storageFlushTimer = null;
+  let configDebounceTimer = null;
   let applyDomAudioMute = () => {};
   let lastPollTickTs = Date.now();
   let lastAnyRoomChangeTs = Date.now();
@@ -287,9 +300,10 @@
   }
 
   function loadAndMigrateTimelineStore() {
-    const inheritV2 = canInheritGlobalV2();
+    const v3Raw = loadJsonRaw(TIMELINE_KEY);
+    const inheritV2 = !v3Raw && canInheritGlobalV2();
     const raw =
-      loadJsonRaw(TIMELINE_KEY) ||
+      v3Raw ||
       (inheritV2 ? loadJsonRaw('mpvr_timeline_global_v2') : null) ||
       loadJsonRaw(`mpvr_timeline_${LEGACY_PAGE_KEY}`) ||
       (inheritV2 ? loadJsonRaw('mpvr_timeline_/query?i=851') || loadJsonRaw('mpvr_timeline_/query') : null) ||
@@ -298,21 +312,24 @@
     const now = Date.now();
     const today = getTodayDateStr();
     const cleaned = {};
+    let needsWrite = !v3Raw && Object.keys(raw || {}).length > 0;
 
     for (const [roomId, data] of Object.entries(raw || {})) {
       if (!data) continue;
       const sameDay = !data.dateStr || data.dateStr === today;
       const withinTtl = data.updatedAt && now - data.updatedAt < TIMELINE_TTL_MS;
       if (sameDay && withinTtl) {
-        const cleanEvents = (Array.isArray(data.events) ? data.events : []).filter(
-          (ev) => ev && Number.isFinite(ev.num) && ev.num > 0
-        );
-        const cleanLate = normalizeLateList(data.lateList, data.updatedAt || now).filter(
-          (item) => item.num > 0
-        );
+        const rawEvents = Array.isArray(data.events) ? data.events : [];
+        const cleanEvents = rawEvents.filter((ev) => ev && Number.isFinite(ev.num) && ev.num > 0);
+        const rawLate = normalizeLateList(data.lateList, data.updatedAt || now);
+        const cleanLate = rawLate.filter((item) => item.num > 0);
+        if (cleanEvents.length !== rawEvents.length || cleanLate.length !== rawLate.length) {
+          needsWrite = true;
+        }
         const firstEvt = cleanEvents.length ? cleanEvents[0] : null;
         const firstTs = firstEvt ? firstEvt.ts : data.updatedAt;
         const rawHwm = data.highWaterMark ?? null;
+        if (rawHwm !== null && rawHwm <= 0) needsWrite = true;
         cleaned[roomId] = {
           dateStr: today,
           dayKey: data.dayKey || getDayKey(new Date(firstTs)),
@@ -324,62 +341,142 @@
           events: cleanEvents,
           updatedAt: data.updatedAt
         };
+      } else {
+        needsWrite = true;
       }
     }
-    saveJson(TIMELINE_KEY, cleaned);
+    if (needsWrite) {
+      saveJson(TIMELINE_KEY, cleaned);
+    }
     return cleaned;
   }
 
-  function saveConfig() {
-    saveJson(CONFIG_KEY, config);
+  function scheduleStorageFlush() {
+    if (storageFlushTimer) return;
+    storageFlushTimer = setTimeout(() => {
+      storageFlushTimer = null;
+      flushDirtyStorage(false);
+    }, STORAGE_FLUSH_INTERVAL_MS);
+  }
+
+  function flushDirtyStorage(includeConfig = true) {
+    if (includeConfig && configDebounceTimer) {
+      clearTimeout(configDebounceTimer);
+      configDebounceTimer = null;
+    }
+    if (includeConfig && dirtyStorage.config) {
+      dirtyStorage.config = false;
+      saveJson(CONFIG_KEY, config);
+    }
+    if (dirtyStorage.cloud) {
+      dirtyStorage.cloud = false;
+      saveJson(CLOUD_CFG_KEY, cloudConfig);
+    }
+    if (dirtyStorage.stats) {
+      dirtyStorage.stats = false;
+      saveJson(STATS_KEY, historyStats);
+    }
+    if (dirtyStorage.timeline) {
+      dirtyStorage.timeline = false;
+      saveJson(TIMELINE_KEY, timelineStore);
+    }
+  }
+
+  function saveConfig(immediate = false) {
+    dirtyStorage.config = true;
+    if (immediate) {
+      if (configDebounceTimer) {
+        clearTimeout(configDebounceTimer);
+        configDebounceTimer = null;
+      }
+      dirtyStorage.config = false;
+      saveJson(CONFIG_KEY, config);
+      return;
+    }
+    if (configDebounceTimer) clearTimeout(configDebounceTimer);
+    configDebounceTimer = setTimeout(() => {
+      configDebounceTimer = null;
+      if (dirtyStorage.config) {
+        dirtyStorage.config = false;
+        saveJson(CONFIG_KEY, config);
+      }
+    }, CONFIG_SAVE_DEBOUNCE_MS);
   }
 
   function saveCloudConfig() {
+    dirtyStorage.cloud = false;
     saveJson(CLOUD_CFG_KEY, cloudConfig);
   }
 
-  function saveHistoryStats() {
-    saveJson(STATS_KEY, historyStats);
+  function saveHistoryStats(immediate = false) {
+    dirtyStorage.stats = true;
+    if (immediate) {
+      dirtyStorage.stats = false;
+      saveJson(STATS_KEY, historyStats);
+      return;
+    }
+    scheduleStorageFlush();
   }
 
-  function saveTimelineStore() {
-    saveJson(TIMELINE_KEY, timelineStore);
+  function saveTimelineStore(immediate = false) {
+    dirtyStorage.timeline = true;
+    if (immediate) {
+      dirtyStorage.timeline = false;
+      saveJson(TIMELINE_KEY, timelineStore);
+      return;
+    }
+    scheduleStorageFlush();
   }
 
-  // ---------- Multi-Tab Voice Lock (Anti-Echo) ----------
-  function claimVoiceLock() {
+  function debounce(fn, delayMs) {
+    let timer = null;
+    return function (...args) {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        fn.apply(this, args);
+      }, delayMs);
+    };
+  }
+
+  // ---------- Multi-Tab Voice Lock (Pure-RAM BroadcastChannel, Zero SSD Writes) ----------
+  function initVoiceChannel() {
+    if (typeof BroadcastChannel !== 'function' || voiceChannel) return;
     try {
-      const now = Date.now();
-      const raw = localStorage.getItem(VOICE_LOCK_KEY);
-      if (raw) {
-        const prev = JSON.parse(raw);
-        if (prev && prev.tabId !== TAB_ID && now - (prev.ts || 0) < 12000) {
+      voiceChannel = new BroadcastChannel(VOICE_CHANNEL_NAME);
+      voiceChannel.onmessage = (e) => {
+        const msg = e && e.data;
+        if (!msg || msg.tabId === TAB_ID) return;
+        if (msg.type === 'PING' && monitoringActive) {
+          voiceChannel.postMessage({ type: 'ACTIVE', tabId: TAB_ID });
+        } else if (msg.type === 'ACTIVE' && monitoringActive) {
           addLog('⚠️ 偵測到另一個分頁也開啟了語音報號，建議關閉其中一個避免回音', 'warn');
         }
-      }
-      localStorage.setItem(VOICE_LOCK_KEY, JSON.stringify({ tabId: TAB_ID, ts: now }));
-    } catch (_) {}
+      };
+    } catch (_) {
+      voiceChannel = null;
+    }
+  }
+
+  function claimVoiceLock() {
+    initVoiceChannel();
+    if (voiceChannel) {
+      try {
+        voiceChannel.postMessage({ type: 'PING', tabId: TAB_ID });
+      } catch (_) {}
+    }
   }
 
   function refreshVoiceLockIfActive() {
-    if (!monitoringActive) return;
-    try {
-      localStorage.setItem(VOICE_LOCK_KEY, JSON.stringify({ tabId: TAB_ID, ts: Date.now() }));
-    } catch (_) {}
+    // 已改為純記憶體 BroadcastChannel，不寫入 localStorage／SSD
   }
 
   function releaseVoiceLock() {
-    try {
-      const raw = localStorage.getItem(VOICE_LOCK_KEY);
-      if (raw) {
-        const prev = JSON.parse(raw);
-        if (prev && prev.tabId === TAB_ID) {
-          localStorage.removeItem(VOICE_LOCK_KEY);
-        }
-      }
-    } catch (_) {}
+    // 關閉分頁時一併把 RAM 緩衝資料刷寫回 SSD
+    flushDirtyStorage(true);
   }
 
+  window.addEventListener('pagehide', () => flushDirtyStorage(true));
   window.addEventListener('beforeunload', releaseVoiceLock);
 
   // ---------- Cloud Sync (GitHub Gist) & JSON Export/Import ----------
@@ -631,7 +728,6 @@
 
   function updateCloudStatusUI(text) {
     cloudConfig.lastSyncStatus = text;
-    saveCloudConfig();
     const el = document.getElementById('mpvr-cloud-status');
     if (el) el.textContent = text;
   }
@@ -702,11 +798,11 @@
           const remoteStats = parsed && parsed.historyStats ? parsed.historyStats : parsed;
           if (remoteStats && typeof remoteStats === 'object') {
             historyStats = mergeHistoryStats(historyStats, remoteStats);
-            saveHistoryStats();
+            saveHistoryStats(true);
           }
           if (parsed && parsed.timelineStore && typeof parsed.timelineStore === 'object') {
             timelineStore = mergeTimelineStore(timelineStore, parsed.timelineStore);
-            saveTimelineStore();
+            saveTimelineStore(true);
             // 同步更新各診間 session 起點為合併後的絕對叫號時間戳
             discoveredRooms.forEach((r) => syncSessionStartFromTimeline(r.id));
           }
@@ -792,10 +888,10 @@
           throw new Error('JSON 格式不符');
         }
         historyStats = mergeHistoryStats(historyStats, imported);
-        saveHistoryStats();
+        saveHistoryStats(true);
         if (parsed && parsed.timelineStore && typeof parsed.timelineStore === 'object') {
           timelineStore = mergeTimelineStore(timelineStore, parsed.timelineStore);
-          saveTimelineStore();
+          saveTimelineStore(true);
           discoveredRooms.forEach((r) => syncSessionStartFromTimeline(r.id));
         }
         updateRoomBadges();
@@ -1949,6 +2045,13 @@
       };
       playTone(587.33, 0, 0.11); // D5
       playTone(880.0, 0.09, 0.14); // A5
+      if (chimeSuspendTimer) clearTimeout(chimeSuspendTimer);
+      chimeSuspendTimer = setTimeout(() => {
+        chimeSuspendTimer = null;
+        if (chimeAudioCtx && chimeAudioCtx.state === 'running') {
+          chimeAudioCtx.suspend().catch(() => {});
+        }
+      }, 450);
       return true;
     } catch (_) {
       return false;
@@ -2575,6 +2678,7 @@
           `${mismatch.room.speechName} 伺服器最新進度已到 #${mismatch.remoteNum}，正在恢復同步`
         );
         if (config.autoReloadOnFreeze) {
+          flushDirtyStorage(true);
           setTimeout(() => location.reload(), 1200);
         }
       } else {
@@ -2587,20 +2691,50 @@
     }
   }
 
+  function stopHeartbeatTicker() {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  }
+
   function startHeartbeatTicker() {
-    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    if (document.hidden) return;
+    if (heartbeatTimer) return;
     heartbeatTimer = setInterval(() => {
       tickHeartbeatUI();
     }, 1000);
   }
 
+  function bindVisibilityLifecycle() {
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        stopHeartbeatTicker();
+        // Level 2：切去背景分頁時立即將 RAM 緩衝檢查點落盤，防意外當機
+        flushDirtyStorage(true);
+      } else {
+        startHeartbeatTicker();
+        updateZenHero();
+        renderTimelineChart(true);
+        updateLastCheckTime();
+        tickHeartbeatUI();
+      }
+    });
+  }
+
   function tickHeartbeatUI() {
+    if (document.hidden) return;
     const room = getPrimaryTrackedRoom();
     if (!room) return;
+    const tl = timelineStore[room.id];
+    const isClosed = Boolean((tl && tl.isClosed) || room.lastNum === null);
+    if (isClosed && !config.zenMode && config.chartCollapsed) return;
+
     const hb = getCurrentPatientHeartbeat(room);
     const fillEls = document.querySelectorAll('[data-mpvr-hb-fill]');
     const textEls = document.querySelectorAll('[data-mpvr-hb-text]');
     const statusEls = document.querySelectorAll('[data-mpvr-hb-status]');
+    if (!fillEls.length && !textEls.length) return;
 
     if (!hb.active) {
       fillEls.forEach((el) => { el.style.width = '0%'; });
@@ -2635,9 +2769,6 @@
       renderRoomList();
       renderChartTabs();
     }
-
-    applyDomAudioMute();
-    refreshVoiceLockIfActive();
 
     const nowMs = Date.now();
     // 邊界防護 #5：偵測 Chrome 背景分頁節流或電腦曾休眠
@@ -2689,9 +2820,11 @@
     probeServerForFreeze(nowMs);
     updateTabTitleAndFavicon();
     updatePipWindow();
-    updateZenHero();
-    renderTimelineChart(anyChanged || source === 'init');
-    updateLastCheckTime();
+    if (!document.hidden) {
+      updateZenHero();
+      renderTimelineChart(anyChanged || source === 'init');
+      updateLastCheckTime();
+    }
   }
 
   function attachObservers() {
@@ -2728,21 +2861,33 @@
   }
 
   function bindSvgTooltips(svg) {
+    if (!svg || svgTooltipsBound) return;
+    svgTooltipsBound = true;
     const tip = ensureTooltipEl();
-    svg.querySelectorAll('[data-tip]').forEach((node) => {
-      node.addEventListener('mouseenter', (e) => {
-        isChartHovering = true;
-        tip.innerHTML = node.getAttribute('data-tip');
-        tip.style.display = 'block';
-        positionTooltip(tip, e);
-      });
-      node.addEventListener('mousemove', (e) => {
-        positionTooltip(tip, e);
-      });
-      node.addEventListener('mouseleave', () => {
-        isChartHovering = false;
-        tip.style.display = 'none';
-      });
+    let activeMarker = null;
+
+    svg.addEventListener('mouseover', (e) => {
+      const node = e.target && e.target.closest ? e.target.closest('[data-tip]') : null;
+      if (!node || node === activeMarker) return;
+      activeMarker = node;
+      isChartHovering = true;
+      tip.innerHTML = node.getAttribute('data-tip');
+      tip.style.display = 'block';
+      positionTooltip(tip, e);
+    });
+
+    svg.addEventListener('mousemove', (e) => {
+      if (!activeMarker) return;
+      positionTooltip(tip, e);
+    });
+
+    svg.addEventListener('mouseout', (e) => {
+      if (!activeMarker) return;
+      const related = e.relatedTarget;
+      if (related && activeMarker.contains(related)) return;
+      activeMarker = null;
+      isChartHovering = false;
+      tip.style.display = 'none';
     });
   }
 
@@ -3022,12 +3167,29 @@
       }
     });
 
-    window.addEventListener('resize', () => {
-      if (!config.chartCollapsed) renderTimelineChart(true);
-    });
+    const onWrapResize = debounce(() => {
+      cachedChartWrapW = wrap.clientWidth;
+      cachedChartWrapH = wrap.clientHeight;
+      if (!config.chartCollapsed && !document.hidden) renderTimelineChart(true);
+    }, 150);
 
+    if (typeof ResizeObserver === 'function') {
+      const ro = new ResizeObserver((entries) => {
+        const cr = entries[0] && entries[0].contentRect;
+        if (cr && cr.width > 0 && cr.height > 0) {
+          cachedChartWrapW = Math.round(cr.width);
+          cachedChartWrapH = Math.round(cr.height);
+        }
+        onWrapResize();
+      });
+      ro.observe(wrap);
+    } else {
+      window.addEventListener('resize', onWrapResize);
+    }
+
+    bindSvgTooltips(document.getElementById('mpvr-chart-svg'));
     renderChartTabs();
-    renderTimelineChart();
+    renderTimelineChart(true);
   }
 
   function scrollChartToLatest() {
@@ -3069,7 +3231,7 @@
   }
 
   function renderTimelineChart(force = false) {
-    if (config.chartCollapsed) return;
+    if (config.chartCollapsed || document.hidden) return;
     if (!force && (isChartHovering || isChartDragging)) return;
     const svg = document.getElementById('mpvr-chart-svg');
     const wrap = document.getElementById('mpvr-chart-canvas-wrap');
@@ -3113,6 +3275,8 @@
     const nowMs = Date.now();
     const isClosed = Boolean(tl.isClosed || room.lastNum === null);
     const lastEvtForKey = tl.events && tl.events.length ? tl.events[tl.events.length - 1] : null;
+    const wrapW = Math.max(220, cachedChartWrapW || (cachedChartWrapW = wrap.clientWidth));
+    const wrapH = Math.max(180, cachedChartWrapH || (cachedChartWrapH = wrap.clientHeight));
     const timeBucket = Math.floor(nowMs / 15000);
     const renderKey = [
       room.id,
@@ -3127,8 +3291,8 @@
       tl.events ? tl.events.length : 0,
       lastEvtForKey ? `${lastEvtForKey.num}_${lastEvtForKey.ts}_${lastEvtForKey.durationSec ?? ''}` : '',
       (tl.lateList || []).map((x) => x.num).join(','),
-      wrap.clientWidth,
-      wrap.clientHeight,
+      wrapW,
+      wrapH,
       isClosed ? 'closed' : timeBucket
     ].join('|');
 
@@ -3237,8 +3401,6 @@
     const prevScrollLeft = wrap.scrollLeft;
     const prevScrollTop = wrap.scrollTop;
 
-    const wrapW = Math.max(220, wrap.clientWidth);
-    const wrapH = Math.max(180, wrap.clientHeight);
     const hasActiveTarget = Boolean(!isClosed && myNum !== null && baseNum !== null && myNum > baseNum);
     // 若已休診，時間軸終點停在最後結算時刻，不再繼續往右拉長
     const effectiveNowMs = isClosed ? tl.updatedAt || events[events.length - 1].ts : nowMs;
@@ -5034,7 +5196,9 @@
       pipWindow.document.body.innerHTML = `<div id="mpvr-pip-content"></div>`;
       pipWindow.addEventListener('pagehide', () => {
         pipWindow = null;
+        lastPipRenderKey = '';
       });
+      lastPipRenderKey = '';
       updatePipWindow();
     } catch (err) {
       addLog(`開啟懸浮窗失敗：${err.message}`, 'warn');
@@ -5061,6 +5225,20 @@
     const rem = !isClosed && myNum !== null && baseNum !== null ? myNum - baseNum : null;
     const pred = rem !== null && rem > 0 ? predictWaitTime(room.id, rem) : null;
     const pace = getRoomPaceSummary(room.id);
+
+    const pipKey = [
+      room.id,
+      room.lastRaw || '',
+      isClosed ? 1 : 0,
+      myNum ?? '',
+      patient,
+      monitoringActive ? 1 : 0,
+      pace.slotLabel || '',
+      pace.ready ? pace.avgMinPerNum.toFixed(1) : '',
+      pred && pred.ready ? `${pred.etaTimeStr}_${pred.expectedMin}_${pred.minMin}_${pred.maxMin}_${pred.leaveTimeStr ?? ''}_${pred.leaveInMin ?? ''}` : ''
+    ].join('|');
+    if (pipKey === lastPipRenderKey) return;
+    lastPipRenderKey = pipKey;
 
     let line1 = '';
     let line2 = '';
@@ -5278,11 +5456,15 @@
   }
 
   function updateZenHero() {
+    if (!config.zenMode || document.hidden) return;
     const hero = document.getElementById('mpvr-zen-hero');
     if (!hero) return;
     const room = getPrimaryTrackedRoom();
     if (!room) {
-      hero.innerHTML = `<div class="mpvr-zen-headline">正在偵測診間進度...</div>`;
+      if (lastZenHeroKey !== 'empty') {
+        lastZenHeroKey = 'empty';
+        hero.innerHTML = `<div class="mpvr-zen-headline">正在偵測診間進度...</div>`;
+      }
       return;
     }
 
@@ -5292,10 +5474,26 @@
     const tl = timelineStore[room.id];
     const isClosed = Boolean((tl && tl.isClosed) || room.lastNum === null);
     const reasonObj = lastEtaReason[room.id];
-    const reasonPill =
-      !isClosed && reasonObj && Date.now() - reasonObj.ts < 20 * 60 * 1000
-        ? `<span class="mpvr-reason-pill">${escapeHtml(reasonObj.text)}</span>`
-        : '';
+    const reasonText =
+      !isClosed && reasonObj && Date.now() - reasonObj.ts < 20 * 60 * 1000 ? reasonObj.text : '';
+
+    const zenKey = [
+      room.id,
+      room.lastRaw || '',
+      isClosed ? 1 : 0,
+      config.darkMode ? 1 : 0,
+      action.tone,
+      action.badge,
+      action.headline,
+      action.subline,
+      conf.label,
+      reasonText,
+      pace.slotLabel || ''
+    ].join('|');
+    if (zenKey === lastZenHeroKey) return;
+    lastZenHeroKey = zenKey;
+
+    const reasonPill = reasonText ? `<span class="mpvr-reason-pill">${escapeHtml(reasonText)}</span>` : '';
 
     hero.innerHTML = `
       <div class="mpvr-zen-left">
@@ -5702,8 +5900,8 @@
       historyStats = {};
       sessionStats = {};
       timelineStore = {};
-      saveHistoryStats();
-      saveTimelineStore();
+      saveHistoryStats(true);
+      saveTimelineStore(true);
       const nowMs = Date.now();
       discoveredRooms.forEach((r) => {
         ensureRoomSessionStats(r.id, r.lastNum, nowMs);
@@ -6019,6 +6217,7 @@
   }
 
   function updateLastCheckTime() {
+    if (config.collapsed || document.hidden) return;
     const el = document.getElementById('mpvr-last-check');
     if (!el) return;
     const now = Date.now();
@@ -6076,12 +6275,14 @@
     }
 
     injectStyles();
+    initVoiceChannel();
     discoverRooms();
     createZenShell();
     createChartPanel();
     createPanel();
     applyThemeAndZenMode();
     bindGlobalShortcuts();
+    bindVisibilityLifecycle();
     attachObservers();
     startPolling();
     startHeartbeatTicker();
